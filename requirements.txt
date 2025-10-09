@@ -1,0 +1,48 @@
+# Core Dependencies
+fastapi==0.104.1
+uvicorn[standard]==0.24.0
+websockets==12.0
+pydantic==2.5.0
+
+# AI/ML Libraries
+torch==2.1.0
+torchaudio==2.1.0
+transformers==4.35.0
+openai==1.3.0
+whisper==1.1.10
+TTS==0.20.0
+langchain==0.0.340
+chromadb==0.4.15
+
+# Audio/Video Processing
+librosa==0.10.1
+soundfile==0.12.1
+opencv-python==4.8.1.78
+Pillow==10.1.0
+moviepy==1.0.3
+
+# Computer Vision & Avatar
+face-alignment==1.3.5
+mediapipe==0.10.7
+insightface==0.7.3
+
+# Database & Storage
+sqlalchemy==2.0.23
+redis==5.0.1
+chromadb==0.4.15
+
+# Utilities
+python-dotenv==1.0.0
+numpy==1.24.3
+pandas==2.1.3
+tqdm==4.66.1
+loguru==0.7.2
+
+# Development
+pytest==7.4.3
+black==23.11.0
+flake8==6.1.0
+mypy==1.7.1
+
+# Zoom Integration (if using official SDK)
+# zoom-sdk-python==1.0.0  # Placeholder - check actual package name
