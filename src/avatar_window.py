@@ -1,0 +1,815 @@
+"""
+Avatar Window Component - PyQt5 animated avatar that syncs with TTS.
+
+Shows idle image when not speaking, animated frames when speaking.
+"""
+
+import sys
+import glob
+import threading
+from typing import Optional
+from pathlib import Path
+
+try:
+    from PyQt5.QtWidgets import QApplication, QLabel, QWidget, QVBoxLayout
+    from PyQt5.QtGui import QPixmap, QPainter, QColor, QFont, QMovie
+    from PyQt5.QtCore import QTimer, Qt, pyqtSignal, QObject, QUrl, QSize
+    PYQT5_AVAILABLE = True
+    
+    # Try to import multimedia support (optional)
+    try:
+        from PyQt5.QtWidgets import QVideoWidget
+        from PyQt5.QtMultimedia import QMediaPlayer, QMediaContent
+        MULTIMEDIA_AVAILABLE = True
+    except ImportError:
+        MULTIMEDIA_AVAILABLE = False
+        QVideoWidget = None
+        QMediaPlayer = None
+        QMediaContent = None
+        print("⚠️  QtMultimedia not available. MP4 files won't be supported.")
+        print("   Install with: pip install 'PyQt5[multimedia]' or use PNG frames instead")
+except ImportError as e:
+    PYQT5_AVAILABLE = False
+    MULTIMEDIA_AVAILABLE = False
+    # Create dummy classes to avoid NameError
+    class QObject:
+        pass
+    QVideoWidget = None
+    QMediaPlayer = None
+    QMediaContent = None
+    print(f"⚠️  PyQt5 not installed. Install with: pip install PyQt5")
+    print(f"   Error: {e}")
+
+
+if PYQT5_AVAILABLE:
+    class AvatarSignals(QObject):
+        """Signals for controlling avatar animation from any thread."""
+        start_speaking = pyqtSignal()
+        stop_speaking = pyqtSignal()
+        speak_text = pyqtSignal(str, str)  # (text, voice_id) - for main thread TTS
+        start_thinking = pyqtSignal()  # Start thinking animation
+        stop_thinking = pyqtSignal()  # Stop thinking animation
+
+
+    class AvatarWindow(QWidget):
+        """
+        Animated avatar window that shows:
+        - Idle image when not speaking
+        - Animated frame sequence when speaking
+        """
+    
+        def __init__(self, frames_folder: str = "avatar/frames", fps: int = 10, persona_name: str = "Philosophy Avatar", window_position: tuple = (0, 0)):
+            super().__init__()
+            
+            self.persona_name = persona_name
+            self.setWindowTitle(f"🎭 {persona_name}")
+            self.setWindowFlag(Qt.WindowStaysOnTopHint, True)
+            self.setAttribute(Qt.WA_TranslucentBackground, False)
+            
+            # Dark theme background
+            self.setStyleSheet("""
+                QWidget {
+                    background-color: #1a1a2e;
+                    border-radius: 12px;
+                }
+            """)
+            
+            layout = QVBoxLayout()
+            layout.setContentsMargins(20, 20, 20, 20)
+            
+            self.label = QLabel()
+            self.label.setAlignment(Qt.AlignCenter)
+            self.label.setStyleSheet("""
+                QLabel {
+                    background-color: #16213e;
+                    border-radius: 8px;
+                    padding: 10px;
+                }
+            """)
+            layout.addWidget(self.label)
+            
+            # Video widget for MP4 files (hidden by default)
+            self.video_widget = None
+            self.media_player = None
+            if MULTIMEDIA_AVAILABLE:
+                try:
+                    self.video_widget = QVideoWidget()
+                    self.video_widget.setStyleSheet("""
+                        QVideoWidget {
+                            background-color: #16213e;
+                            border-radius: 8px;
+                        }
+                    """)
+                    self.video_widget.hide()  # Hidden by default
+                    layout.addWidget(self.video_widget)
+                    self.media_player = QMediaPlayer(None, QMediaPlayer.VideoSurface)
+                    self.media_player.setVideoOutput(self.video_widget)
+                except Exception as e:
+                    print(f"⚠️  Could not initialize video player: {e}")
+                    self.video_widget = None
+                    self.media_player = None
+            
+            # Status label
+            self.status_label = QLabel("💭 Idle")
+            self.status_label.setAlignment(Qt.AlignCenter)
+            self.status_label.setStyleSheet("""
+                QLabel {
+                    color: #e0e0e0;
+                    font-size: 14px;
+                    font-weight: bold;
+                    padding: 8px;
+                }
+            """)
+            layout.addWidget(self.status_label)
+            
+            self.setLayout(layout)
+            
+            # Load animation frames
+            self.frames_folder = Path(frames_folder)
+            self.frames = []
+            self.idle_frame = None
+            self._load_frames()
+            
+            # Animation state
+            self.is_speaking = False
+            self.is_thinking = False
+            self.current_frame = 0
+            self.fps = fps
+            
+            # Timer for animation loop
+            self.timer = QTimer()
+            self.timer.timeout.connect(self.update_frame)
+            self.timer.start(1000 // fps)
+            
+            # Signals for thread-safe control
+            self.signals = AvatarSignals()
+            self.signals.start_speaking.connect(self._on_start_speaking)
+            self.signals.stop_speaking.connect(self._on_stop_speaking)
+            self.signals.start_thinking.connect(self._on_start_thinking)
+            self.signals.stop_thinking.connect(self._on_stop_thinking)
+            self.signals.speak_text.connect(self._on_speak_text)
+            
+            # TTS engine (using Piper TTS)
+            self._tts_engine = None
+            self._tts_engine_fallback = None
+            self._tts_voice_id = None
+            self._tts_temp_dir = None
+            self._last_audio_path = None
+            self._init_tts()
+            
+            # Flag to track if we're currently speaking (for blocking wait)
+            self._speaking_complete = threading.Event()
+            self._speaking_complete.set()  # Initially not speaking
+            
+            # Set initial size and position
+            self.resize(320, 400)
+            if window_position:
+                self.move(window_position[0], window_position[1])
+        
+        def _load_frames(self):
+            """Load animation frames from folder with subdirectories support."""
+            frames_folder = self.frames_folder
+            talking_folder = frames_folder / "talking"
+            thinking_folder = frames_folder / "thinking"
+            
+            # Define the idle frame (mouth closed) - in main directory
+            # Support multiple naming conventions for different avatars
+            idle_candidates = [
+                "BasePortrait(Eyes Forward, Mouth Closed).png",  # Tocqueville
+                "immanuel_kant_Base.png",  # Kant
+                "base.png",
+                "idle.png",
+                "closed.png",
+                "Base.png"
+            ]
+            
+            # Load idle frame from main directory
+            self.idle_frame = None
+            for candidate in idle_candidates:
+                idle_path = frames_folder / candidate
+                if idle_path.exists():
+                    self.idle_frame = QPixmap(str(idle_path))
+                    print(f"✅ Loaded idle frame: {candidate}")
+                    break
+            
+            # Load talking animation sequence from talking/ subdirectory
+            self.frames = []
+            if talking_folder.exists():
+                # Try to load from talking/ subdirectory - loads ALL .png files
+                # Exclude thinking.png if it's in talking/ (should be in thinking/ instead)
+                talking_frames = sorted(talking_folder.glob("*.png"))
+                # Filter out thinking.png from talking frames
+                talking_frames = [f for f in talking_frames if f.name.lower() != "thinking.png"]
+                
+            if talking_frames:
+                self.frames = [QPixmap(str(p)) for p in talking_frames]
+                self._frame_paths = talking_frames  # Store paths for lip sync matching
+                frame_names = [f.name for f in talking_frames]
+                print(f"✅ Loaded {len(self.frames)} talking frames from 'talking/' directory:")
+                for i, name in enumerate(frame_names, 1):
+                    print(f"   {i}. {name}")
+                print(f"   → Animation will use lip sync if available, else cycle through all {len(self.frames)} frames")
+                
+                # Warn if thinking.png was found in talking/ directory
+                if any(f.name.lower() == "thinking.png" for f in sorted(talking_folder.glob("*.png"))):
+                    print(f"   ⚠️  Note: 'thinking.png' found in talking/ directory - it will be excluded from talking animation")
+                    print(f"   💡 Consider moving it to 'thinking/' directory for thinking animation")
+                else:
+                    # Fallback: try old location (main directory)
+                    talking_sequence = [
+                        "BasePortrait(Eyes Forward, Mouth Closed).png",
+                        "Lips Slightly Open.png",
+                        "Mouth Fully Open.png",
+                    ]
+                    for frame_name in talking_sequence:
+                        frame_path = frames_folder / frame_name
+                        if frame_path.exists():
+                            self.frames.append(QPixmap(str(frame_path)))
+            else:
+                # Fallback: try old location (main directory)
+                talking_sequence = [
+                    "BasePortrait(Eyes Forward, Mouth Closed).png",
+                    "Lips Slightly Open.png",
+                    "Mouth Fully Open.png",
+                ]
+                for frame_name in talking_sequence:
+                    frame_path = frames_folder / frame_name
+                    if frame_path.exists():
+                        self.frames.append(QPixmap(str(frame_path)))
+            
+            # Load thinking animation sequence from thinking/ subdirectory
+            self.thinking_frames = []
+            if thinking_folder.exists():
+                # Load .png files from thinking/ directory
+                thinking_frames = sorted(thinking_folder.glob("*.png"))
+                if thinking_frames:
+                    self.thinking_frames = [QPixmap(str(p)) for p in thinking_frames]
+                    frame_names = [f.name for f in thinking_frames]
+                    print(f"✅ Loaded {len(self.thinking_frames)} thinking frames from 'thinking/' directory:")
+                    for i, name in enumerate(frame_names, 1):
+                        print(f"   {i}. {name}")
+                
+                # Also check if thinking.png exists in talking/ directory (fallback)
+                if not self.thinking_frames and talking_folder.exists():
+                    thinking_fallback = talking_folder / "thinking.png"
+                    if thinking_fallback.exists():
+                        self.thinking_frames = [QPixmap(str(thinking_fallback))]
+                        print(f"✅ Loaded thinking frame from 'talking/thinking.png' (fallback)")
+                        print(f"   💡 Consider moving it to 'thinking/' directory for better organization")
+            
+            # If no talking frames found, try fallback
+            if not self.frames:
+                frame_paths = sorted(frames_folder.glob("*.png"))
+                if frame_paths:
+                    self.frames = [QPixmap(str(p)) for p in frame_paths]
+                    print(f"✅ Loaded {len(self.frames)} animation frames (fallback)")
+            
+            # Set idle frame
+            if not self.idle_frame:
+                if self.frames:
+                    self.idle_frame = self.frames[0]
+                elif self.thinking_frames:
+                    self.idle_frame = self.thinking_frames[0]
+                else:
+                    print("⚠️  No animation frames found. Creating placeholders...")
+                    self._create_placeholder_frames()
+                    return
+            
+            # Set initial display to idle frame
+            if self.idle_frame:
+                self.label.setPixmap(self.idle_frame.scaled(280, 280, Qt.KeepAspectRatio, Qt.SmoothTransformation))
+        
+        def _create_placeholder_frames(self):
+            """Create placeholder frames if none exist."""
+            # Create a simple placeholder pixmap
+            self.frames = []
+            
+            # Create 8 placeholder frames with different "mouth" states
+            for i in range(8):
+                pixmap = QPixmap(280, 280)
+                pixmap.fill(QColor("#2d3436"))
+                
+                painter = QPainter(pixmap)
+                painter.setRenderHint(QPainter.Antialiasing)
+                
+                # Draw face circle
+                painter.setBrush(QColor("#636e72"))
+                painter.setPen(Qt.NoPen)
+                painter.drawEllipse(40, 40, 200, 200)
+                
+                # Draw eyes
+                painter.setBrush(QColor("#dfe6e9"))
+                painter.drawEllipse(90, 100, 30, 30)
+                painter.drawEllipse(160, 100, 30, 30)
+                
+                # Draw mouth (animated)
+                painter.setBrush(QColor("#2d3436"))
+                mouth_height = 10 + (i % 4) * 10  # Animate mouth open/close
+                painter.drawEllipse(110, 160, 60, mouth_height)
+                
+                painter.end()
+                self.frames.append(pixmap)
+            
+            self.idle_frame = self.frames[0]
+            self.label.setPixmap(self.idle_frame)
+            
+            print("✅ Created 8 placeholder animation frames")
+            print(f"   Add your own frames to: {self.frames_folder}/")
+        
+        def _on_start_speaking(self):
+            """Called when TTS starts speaking."""
+            self.is_speaking = True
+            self.current_frame = 0
+            self.status_label.setText("🗣️ Speaking...")
+            self.status_label.setStyleSheet("""
+                QLabel {
+                    color: #00cec9;
+                    font-size: 14px;
+                    font-weight: bold;
+                    padding: 8px;
+                }
+            """)
+            print(f"🎭 [Animation] START - {len(self.frames)} frames available")
+        
+        def _on_stop_speaking(self):
+            """Called when TTS stops speaking."""
+            self.is_speaking = False
+            if self.idle_frame:
+                self.label.setPixmap(self.idle_frame.scaled(280, 280, Qt.KeepAspectRatio, Qt.SmoothTransformation))
+            self.status_label.setText("💭 Idle")
+            self.status_label.setStyleSheet("""
+                QLabel {
+                    color: #e0e0e0;
+                    font-size: 14px;
+                    font-weight: bold;
+                    padding: 8px;
+                }
+            """)
+            print("🎭 [Animation] STOP - returning to idle")
+        
+        def _on_start_thinking(self):
+            """Called when avatar starts thinking (retrieving/processing)."""
+            self.is_thinking = True
+            self.current_frame = 0
+            self.status_label.setText("🤔 Thinking...")
+            self.status_label.setStyleSheet("""
+                QLabel {
+                    color: #fdcb6e;
+                    font-size: 14px;
+                    font-weight: bold;
+                    padding: 8px;
+                }
+            """)
+            
+            # Handle MP4 video
+            if self.thinking_video and self.media_player and self.video_widget:
+                try:
+                    self.label.hide()
+                    self.video_widget.show()
+                    self.media_player.setMedia(QMediaContent(QUrl.fromLocalFile(self.thinking_video)))
+                    self.media_player.setPosition(0)  # Start from beginning
+                    self.media_player.play()
+                    print(f"🎬 [Thinking] Playing video: {Path(self.thinking_video).name}")
+                except Exception as e:
+                    print(f"⚠️  Could not play thinking video: {e}")
+                    self.video_widget.hide()
+                    self.label.show()
+            # Handle GIF animation
+            elif self.thinking_movie:
+                try:
+                    self.label.setMovie(self.thinking_movie)
+                    self.thinking_movie.start()
+                    print(f"🎬 [Thinking] Playing GIF animation")
+                except Exception as e:
+                    print(f"⚠️  Could not play thinking GIF: {e}")
+            # Handle frame-by-frame animation
+            elif self.thinking_frames:
+                self.label.show()
+                if self.video_widget:
+                    self.video_widget.hide()
+                print(f"🎬 [Thinking] Using {len(self.thinking_frames)} thinking frames")
+            else:
+                print("⚠️  No thinking animation available")
+        
+        def _on_stop_thinking(self):
+            """Called when avatar stops thinking."""
+            self.is_thinking = False
+            self.current_frame = 0
+            
+            # Stop video playback
+            if self.media_player:
+                self.media_player.stop()
+            if self.video_widget:
+                self.video_widget.hide()
+            
+            # Stop GIF animation
+            if self.thinking_movie:
+                self.thinking_movie.stop()
+                self.label.setMovie(None)
+            
+            # Show label again
+            self.label.show()
+            
+            # Return to idle frame
+            if self.idle_frame:
+                self.label.setPixmap(self.idle_frame.scaled(280, 280, Qt.KeepAspectRatio, Qt.SmoothTransformation))
+            
+            self.status_label.setText("💭 Idle")
+            self.status_label.setStyleSheet("""
+                QLabel {
+                    color: #e0e0e0;
+                    font-size: 14px;
+                    font-weight: bold;
+                    padding: 8px;
+                }
+            """)
+            print("💭 [Thinking] STOP - returning to idle")
+        
+        def _init_tts(self):
+            """Initialize TTS engine on main thread (using Piper TTS)."""
+            try:
+                from piper import PiperVoice
+                from piper.download import ensure_voice_exists, find_voice
+                import os
+                import tempfile
+                
+                # Get voice model name from config
+                voice_name = settings.piper_voice
+                
+                # Ensure voice model is downloaded
+                voice_path = ensure_voice_exists(voice_name, [])
+                if not voice_path:
+                    print(f"⚠️  Voice '{voice_name}' not found, using default")
+                    voice_name = "en_US-lessac-medium"  # Default fallback
+                    voice_path = ensure_voice_exists(voice_name, [])
+                
+                if voice_path:
+                    # Load Piper voice model
+                    self._tts_engine = PiperVoice.load(voice_path)
+                    self._tts_voice_id = voice_name
+                    print(f"✅ Piper TTS initialized with voice: {voice_name}")
+                else:
+                    print("⚠️  Could not load Piper voice, falling back to pyttsx3")
+                    self._tts_engine = None
+                    # Fallback to pyttsx3
+                    try:
+                        import pyttsx3
+                        self._tts_engine_fallback = pyttsx3.init()
+                        self._tts_engine_fallback.setProperty('rate', 210)
+                        self._tts_engine_fallback.setProperty('volume', 0.9)
+                        print("✅ Using pyttsx3 fallback")
+                    except:
+                        self._tts_engine_fallback = None
+                
+                # Create temp directory for audio files (for Rhubarb lip sync)
+                self._tts_temp_dir = tempfile.mkdtemp(prefix="piper_tts_")
+                
+            except ImportError:
+                print("⚠️  Piper TTS not installed, falling back to pyttsx3")
+                print("   Install with: pip install piper-tts")
+                try:
+                    import pyttsx3
+                    self._tts_engine = None
+                    self._tts_engine_fallback = pyttsx3.init()
+                    self._tts_engine_fallback.setProperty('rate', 210)
+                    self._tts_engine_fallback.setProperty('volume', 0.9)
+                    print("✅ Using pyttsx3 fallback")
+                except Exception as e:
+                    print(f"⚠️  TTS init error: {e}")
+                    self._tts_engine = None
+                    self._tts_engine_fallback = None
+            except Exception as e:
+                print(f"⚠️  TTS init error: {e}")
+                self._tts_engine = None
+                self._tts_engine_fallback = None
+        
+        def _on_speak_text(self, text: str, voice_id: str):
+            """Speak text on main thread using Piper TTS (with Rhubarb lip sync support)."""
+            import time
+            import os
+            import tempfile
+            import sounddevice as sd
+            import soundfile as sf
+            
+            # Try Piper first, fallback to pyttsx3
+            tts_engine = self._tts_engine if hasattr(self, '_tts_engine') and self._tts_engine else None
+            tts_fallback = self._tts_engine_fallback if hasattr(self, '_tts_engine_fallback') and self._tts_engine_fallback else None
+            
+            if not tts_engine and not tts_fallback:
+                print("⚠️  TTS engine not available")
+                self._speaking_complete.set()
+                return
+            
+            try:
+                # Start animation
+                self.is_speaking = True
+                self.current_frame = 0
+                self.status_label.setText("🗣️ Speaking...")
+                
+                start_time = time.time()
+                print(f"🔊 [TTS-Main] Speaking: '{text[:50]}...' " if len(text) > 50 else f"🔊 [TTS-Main] Speaking: '{text}'")
+                
+                if tts_engine:
+                    # Use Piper TTS (high-quality neural TTS)
+                    # Generate audio file for playback and lip sync
+                    temp_audio = tempfile.NamedTemporaryFile(delete=False, suffix='.wav', dir=self._tts_temp_dir)
+                    temp_audio_path = temp_audio.name
+                    temp_audio.close()
+                    
+                    # Synthesize speech using Piper
+                    with open(temp_audio_path, 'wb') as f:
+                        for audio_bytes in tts_engine.synthesize(text):
+                            f.write(audio_bytes)
+                    
+                    # Load and play audio
+                    audio_data, sample_rate = sf.read(temp_audio_path)
+                    
+                    # Play audio while processing Qt events for smooth animation
+                    sd.play(audio_data, sample_rate)
+                    
+                    # Process Qt events while playing
+                    while sd.get_stream().active:
+                        QApplication.processEvents()
+                        time.sleep(0.01)  # Small sleep to prevent CPU spinning
+                    
+                    sd.wait()  # Wait for playback to finish
+                    
+                    # Generate lip sync data if enabled (BEFORE deleting audio file)
+                    if settings.enable_lip_sync:
+                        try:
+                            from src.lip_sync import generate_lip_sync
+                            lip_sync_data = generate_lip_sync(temp_audio_path)
+                            if lip_sync_data:
+                                self._lip_sync_data = lip_sync_data
+                                self._lip_sync_start_time = start_time
+                                print("✅ Lip sync data generated")
+                            else:
+                                self._lip_sync_data = None
+                        except Exception as e:
+                            print(f"⚠️  Lip sync error: {e}")
+                            self._lip_sync_data = None
+                    else:
+                        self._lip_sync_data = None
+                    
+                    # Clean up temp file (after lip sync processing)
+                    try:
+                        os.unlink(temp_audio_path)
+                    except:
+                        pass
+                    
+                elif tts_fallback:
+                    # Fallback to pyttsx3
+                    tts_fallback.say(text)
+                    while tts_fallback._inLoop:
+                        QApplication.processEvents()
+                    tts_fallback.runAndWait()
+                
+                elapsed = time.time() - start_time
+                print(f"🔊 [TTS-Main] Done in {elapsed:.2f}s")
+                
+                # Stop animation
+                self.is_speaking = False
+                if self.idle_frame:
+                    self.label.setPixmap(self.idle_frame.scaled(280, 280, Qt.KeepAspectRatio, Qt.SmoothTransformation))
+                self.status_label.setText("💭 Idle")
+                
+            except Exception as e:
+                print(f"❌ TTS error: {e}")
+                import traceback
+                traceback.print_exc()
+                self.is_speaking = False
+            finally:
+                # Signal completion to waiting thread
+                self._speaking_complete.set()
+        
+        def update_frame(self):
+            """Update animation frame (called by timer). Cycles through ALL frames."""
+            if self.is_speaking and self.frames:
+                # Talking animation - cycles through ALL frames in self.frames
+                frame = self.frames[self.current_frame]
+                self.label.setPixmap(frame.scaled(280, 280, Qt.KeepAspectRatio, Qt.SmoothTransformation))
+                # Cycle through all frames: 0, 1, 2, ..., len-1, then back to 0
+                self.current_frame = (self.current_frame + 1) % len(self.frames)
+            elif self.is_thinking:
+                # Thinking animation - video/GIF handled separately, frames handled here
+                if self.thinking_frames:
+                    # Frame-by-frame animation
+                    frame = self.thinking_frames[self.current_frame]
+                    self.label.setPixmap(frame.scaled(280, 280, Qt.KeepAspectRatio, Qt.SmoothTransformation))
+                    self.current_frame = (self.current_frame + 1) % len(self.thinking_frames)
+                # Note: Video and GIF are handled in _on_start_thinking, not here
+            elif not self.is_speaking and not self.is_thinking and self.idle_frame:
+                # Idle state
+                self.label.setPixmap(self.idle_frame.scaled(280, 280, Qt.KeepAspectRatio, Qt.SmoothTransformation))
+                self.current_frame = 0
+        
+        def start_speaking(self):
+            """Thread-safe method to start speaking animation."""
+            self.signals.start_speaking.emit()
+        
+        def stop_speaking(self):
+            """Thread-safe method to stop speaking animation."""
+            self.signals.stop_speaking.emit()
+        
+        def start_thinking(self):
+            """Thread-safe method to start thinking animation."""
+            self.signals.start_thinking.emit()
+        
+        def stop_thinking(self):
+            """Thread-safe method to stop thinking animation."""
+            self.signals.stop_thinking.emit()
+
+
+# Global reference to avatar window and signals (only if PyQt5 available)
+_avatar_window: Optional[AvatarWindow] = None
+_avatar_signals: Optional[AvatarSignals] = None
+_app: Optional[QApplication] = None
+
+
+def get_avatar_signals() -> Optional[AvatarSignals]:
+    """Get the global avatar signals for controlling animation."""
+    return _avatar_signals
+
+
+def launch_avatar_window(frames_folder: str = "avatar/frames", fps: int = 10) -> Optional[AvatarWindow]:
+    """
+    Launch the avatar window (blocking - run in separate thread).
+    
+    Args:
+        frames_folder: Path to folder containing animation frames (*.png)
+        fps: Animation frames per second
+        
+    Returns:
+        AvatarWindow instance
+    """
+    global _avatar_window, _avatar_signals, _app
+    
+    if not PYQT5_AVAILABLE:
+        print("❌ PyQt5 not available. Avatar window disabled.")
+        return None
+    
+    _app = QApplication(sys.argv)
+    _avatar_window = AvatarWindow(frames_folder, fps)
+    _avatar_signals = _avatar_window.signals
+    
+    _avatar_window.show()
+    _app.exec_()
+    
+    return _avatar_window
+
+
+def start_avatar_thread(frames_folder: str = "avatar/frames", fps: int = 10) -> Optional[threading.Thread]:
+    """
+    DEPRECATED: On macOS, PyQt5 must run on main thread.
+    Use run_with_avatar() instead which runs voice loop in background.
+    """
+    print("⚠️  Cannot run PyQt5 in background thread on macOS.")
+    print("   Use run_with_avatar() to run avatar on main thread.")
+    return None
+
+
+# Convenience functions for TTS integration
+def avatar_start_speaking():
+    """Signal avatar to start speaking animation (thread-safe)."""
+    if _avatar_signals:
+        _avatar_signals.start_speaking.emit()
+
+
+def avatar_stop_speaking():
+    """Signal avatar to stop speaking animation (thread-safe)."""
+    if _avatar_signals:
+        _avatar_signals.stop_speaking.emit()
+
+
+def avatar_speak_text(text: str, voice_id: str = ""):
+    """
+    Speak text using main-thread TTS (required for macOS).
+    
+    This function blocks until speech is complete.
+    Animation is handled automatically.
+    
+    Args:
+        text: Text to speak
+        voice_id: Optional voice ID to use
+    """
+    global _avatar_window
+    
+    if _avatar_window:
+        # Clear the completion flag
+        _avatar_window._speaking_complete.clear()
+        # Emit signal to main thread
+        _avatar_signals.speak_text.emit(text, voice_id)
+        # Wait for completion (with timeout to prevent deadlock)
+        _avatar_window._speaking_complete.wait(timeout=60)
+    else:
+        # Fallback: try to speak without avatar
+        try:
+            from src.tts.synthesizer import speak_text
+            speak_text(text, voice_id=voice_id if voice_id else None)
+        except Exception as e:
+            print(f"⚠️  TTS fallback error: {e}")
+
+
+def run_with_avatar(voice_loop_func, frames_folder: str = "avatar/frames", fps: int = 10):
+    """
+    Run the avatar window on main thread with voice loop in background.
+    
+    This is required on macOS where PyQt5 must run on the main thread.
+    
+    Args:
+        voice_loop_func: Function to run voice interaction loop (will run in background thread)
+        frames_folder: Path to folder containing animation frames
+        fps: Animation frames per second
+    """
+    global _avatar_window, _avatar_signals, _app
+    
+    if not PYQT5_AVAILABLE:
+        print("❌ PyQt5 not available. Running voice loop without avatar.")
+        voice_loop_func()
+        return
+    
+    # Create app on main thread
+    _app = QApplication(sys.argv)
+    _avatar_window = AvatarWindow(frames_folder, fps)
+    _avatar_signals = _avatar_window.signals
+    
+    # Start voice loop in background thread
+    voice_thread = threading.Thread(target=voice_loop_func, daemon=True)
+    voice_thread.start()
+    
+    # Show window and run Qt event loop on main thread
+    _avatar_window.show()
+    print("✅ Avatar window running on main thread")
+    
+    try:
+        _app.exec_()
+    except KeyboardInterrupt:
+        print("\n👋 Closing avatar window...")
+
+
+def run_with_multiple_avatars(avatar_configs: list, shared_voice_loop_func):
+    """
+    Run multiple avatar windows simultaneously on main thread.
+    
+    Args:
+        avatar_configs: List of dicts with keys:
+            - persona_key: str (e.g., "tocqueville", "kant")
+            - frames_folder: str (optional, defaults to "avatar/frames")
+            - fps: int (optional, defaults to 10)
+            - window_position: tuple (x, y) for window position
+        shared_voice_loop_func: Function that handles voice interaction for all avatars
+    """
+    global _app
+    
+    if not PYQT5_AVAILABLE:
+        print("❌ PyQt5 not available. Running voice loop without avatars.")
+        shared_voice_loop_func()
+        return
+    
+    # Create app on main thread (shared for all windows)
+    _app = QApplication(sys.argv)
+    
+    # Create all avatar windows
+    avatar_windows = []
+    for i, config in enumerate(avatar_configs):
+        persona_key = config.get("persona_key", "tocqueville")
+        frames_folder = config.get("frames_folder", "avatar/frames")
+        fps = config.get("fps", 10)
+        window_position = config.get("window_position", (i * 350, 100))
+        
+        from src.rag.prompts import PERSONAS
+        persona_name = PERSONAS.get(persona_key, {}).get("name", "Philosophy Avatar")
+        
+        avatar_window = AvatarWindow(
+            frames_folder=frames_folder,
+            fps=fps,
+            persona_name=persona_name,
+            window_position=window_position
+        )
+        avatar_windows.append({
+            "window": avatar_window,
+            "persona_key": persona_key,
+            "signals": avatar_window.signals
+        })
+        avatar_window.show()
+        print(f"✅ Avatar window for {persona_name} created at position {window_position}")
+    
+    # Start shared voice loop in background thread
+    voice_thread = threading.Thread(target=shared_voice_loop_func, daemon=True, args=(avatar_windows,))
+    voice_thread.start()
+    
+    print(f"✅ {len(avatar_windows)} avatar windows running on main thread")
+    
+    try:
+        _app.exec_()
+    except KeyboardInterrupt:
+        print("\n👋 Closing avatar windows...")
+
+
+if __name__ == "__main__":
+    # Test the avatar window
+    print("🎭 Testing Avatar Window...")
+    print("   Press Ctrl+C to exit")
+    
+    launch_avatar_window()
+

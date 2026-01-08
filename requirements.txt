@@ -1,0 +1,46 @@
+# Core Framework
+fastapi>=0.104.0
+uvicorn[standard]>=0.24.0
+pydantic>=2.0.0
+pydantic-settings>=2.0.0
+python-dotenv>=1.0.0
+
+# Vector Database & Embeddings
+chromadb>=0.4.0
+sentence-transformers>=2.2.0
+
+# LLM Providers (local-first, cloud optional)
+ollama>=0.1.0  # Local LLM via Ollama (recommended, no API key needed)
+openai>=1.0.0  # Optional: For OpenAI embeddings and LLM
+anthropic>=0.7.0  # Optional: For Anthropic Claude
+
+# Hybrid Retrieval
+rank-bm25>=0.2.2  # BM25 sparse search
+transformers>=4.35.0  # For cross-encoder reranking
+torch>=2.0.0  # Required by transformers
+
+# ASR (Automatic Speech Recognition)
+faster-whisper>=1.0.0  # High-performance Whisper (CTranslate2) - 4x faster than openai-whisper
+silero-vad>=4.0.0  # Voice Activity Detection for real-time speech detection
+
+# TTS (Text-to-Speech) - Local, high-quality neural TTS  
+piper-tts>=1.0.0  # Fast local neural TTS (replaces pyttsx3)
+# Note: If piper-tts fails, try: pip install piper
+# Note: Rhubarb Lip Sync is a separate binary - download from: https://github.com/DanielSWolf/rhubarb-lip-sync
+
+# Avatar Window (animated visual avatar)
+PyQt5>=5.15.0  # GUI for avatar animation window
+
+# HTTP Requests
+requests>=2.31.0
+
+# Utilities
+numpy>=1.24.0
+pathlib2>=2.3.7; python_version < '3.4'
+
+# Testing (optional, for development)
+pytest>=7.4.0
+pytest-asyncio>=0.21.0
+
+# Zoom SDK (when ready)
+# zoomus>=2.0.0  # Uncomment when implementing Zoom integration

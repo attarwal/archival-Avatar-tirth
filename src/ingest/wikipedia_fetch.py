@@ -1,5 +1,5 @@
 import json, pathlib
-from utils.text import clean_wiki_text
+from src.utils.text import clean_wiki_text
 
 
 # Assumes you will provide the raw Wikipedia wikitext or HTML in data/raw/wiki
