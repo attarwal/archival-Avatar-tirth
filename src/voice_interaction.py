@@ -1352,12 +1352,23 @@ def run_debate(topic: str, persona_keys: list, avatar_windows: list = None, roun
                         break
                 if target:
                     _set_thinking_for_others(persona_key, True)
+                    # Ensure current speaker is not in thinking state
+                    try:
+                        target["window"].stop_thinking()
+                    except Exception:
+                        pass
                     speak_direct(response, avatar_window=target["window"])
-                    _set_thinking_for_others(persona_key, False)
                 else:
                     speak_direct(response)
             else:
                 speak_direct(response)
+    # Debate finished: stop all thinking animations
+    if avatar_windows:
+        for av in avatar_windows:
+            try:
+                av["window"].stop_thinking()
+            except Exception:
+                pass
 
 
 

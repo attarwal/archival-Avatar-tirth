@@ -177,6 +177,8 @@ if PYQT5_AVAILABLE:
             self._next_expression_at = 18
             self._eye_index = 0
             self._misc_index = 0
+            self._thinking_frame_counter = 0
+            self._thinking_frame_step = 3
             
             # Set initial size and position
             self.resize(320, 400)
@@ -835,10 +837,12 @@ if PYQT5_AVAILABLE:
             elif self.is_thinking:
                 # Thinking animation - video/GIF handled separately, frames handled here
                 if self.thinking_frames:
-                    # Frame-by-frame animation
-                    frame = self.thinking_frames[self.current_frame]
-                    self.label.setPixmap(frame.scaled(280, 280, Qt.KeepAspectRatio, Qt.SmoothTransformation))
-                    self.current_frame = (self.current_frame + 1) % len(self.thinking_frames)
+                    # Frame-by-frame animation (slower)
+                    self._thinking_frame_counter += 1
+                    if self._thinking_frame_counter % self._thinking_frame_step == 0:
+                        frame = self.thinking_frames[self.current_frame]
+                        self.label.setPixmap(frame.scaled(280, 280, Qt.KeepAspectRatio, Qt.SmoothTransformation))
+                        self.current_frame = (self.current_frame + 1) % len(self.thinking_frames)
                 # Note: Video and GIF are handled in _on_start_thinking, not here
             elif not self.is_speaking and not self.is_thinking and self.idle_frame:
                 # Idle state
