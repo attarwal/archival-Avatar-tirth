@@ -1,7 +1,7 @@
 """Streaming answerer for real-time conversational responses."""
 
 from typing import Literal, Optional, Iterator
-from src.rag.retriever import retrieve
+from src.rag.retriever import retrieve, get_collection_for_persona
 from src.rag.prompts import get_persona_template, PERSONAS, INSTRUCTOR_SYSTEM_TEMPLATE
 from src.rag.llm_client import call_llm
 from src.rag.cache import get_cached_answer
@@ -30,7 +30,11 @@ def synthesize_answer_streaming(
     if mode == "avatar":
         persona_key = persona.get("key", "").lower() if persona else ""
         # Use persona-specific collection (new approach)
+        coll_name = get_collection_for_persona(persona_key)
         hits = retrieve(query, persona_key=persona_key, k=2)
+        print(f"📚 Retrieval ({persona_key or 'unknown'}): {coll_name} hits={len(hits)}")
+        if not hits:
+            print("⚠️  No retrieval hits; responding without context")
         if persona_key in PERSONAS:
             sys = get_persona_template(persona_key)
         else:

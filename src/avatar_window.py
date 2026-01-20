@@ -7,6 +7,8 @@ Shows idle image when not speaking, animated frames when speaking.
 import sys
 import glob
 import threading
+import time
+import random
 from typing import Optional
 from pathlib import Path
 
@@ -18,8 +20,8 @@ try:
     
     # Try to import multimedia support (optional)
     try:
-        from PyQt5.QtWidgets import QVideoWidget
         from PyQt5.QtMultimedia import QMediaPlayer, QMediaContent
+        from PyQt5.QtMultimediaWidgets import QVideoWidget
         MULTIMEDIA_AVAILABLE = True
     except ImportError:
         MULTIMEDIA_AVAILABLE = False
@@ -91,6 +93,8 @@ if PYQT5_AVAILABLE:
             # Video widget for MP4 files (hidden by default)
             self.video_widget = None
             self.media_player = None
+            self.thinking_video = None
+            self.thinking_movie = None
             if MULTIMEDIA_AVAILABLE:
                 try:
                     self.video_widget = QVideoWidget()
@@ -157,9 +161,22 @@ if PYQT5_AVAILABLE:
             self._last_audio_path = None
             self._init_tts()
             
+            # Lip sync state
+            self._lip_sync_data = None
+            self._lip_sync_start_time = 0.0
+            
             # Flag to track if we're currently speaking (for blocking wait)
             self._speaking_complete = threading.Event()
             self._speaking_complete.set()  # Initially not speaking
+
+            # Blink cadence control (approx every 8-10 words while speaking)
+            self._blink_words_since = 0
+            self._next_blink_at = 9
+            self._blink_until_time = 0.0
+            self._talk_frame_counter = 0
+            self._next_expression_at = 18
+            self._eye_index = 0
+            self._misc_index = 0
             
             # Set initial size and position
             self.resize(320, 400)
@@ -194,6 +211,15 @@ if PYQT5_AVAILABLE:
             
             # Load talking animation sequence from talking/ subdirectory
             self.frames = []
+            self.mouth_frames = []
+            self._talking_pixmaps = {}
+            self._talking_paths = []
+            self._talking_mouth_paths = []
+            self._talking_eye_paths = []
+            self._talking_eye_only_paths = []
+            self._talking_blink_paths = []
+            self._talking_misc_paths = []
+            self._mouth_sequence_paths = []
             if talking_folder.exists():
                 # Try to load from talking/ subdirectory - loads ALL .png files
                 # Exclude thinking.png if it's in talking/ (should be in thinking/ instead)
@@ -202,8 +228,49 @@ if PYQT5_AVAILABLE:
                 talking_frames = [f for f in talking_frames if f.name.lower() != "thinking.png"]
                 
             if talking_frames:
-                self.frames = [QPixmap(str(p)) for p in talking_frames]
+                self._talking_paths = talking_frames[:]
+                self._talking_pixmaps = {p: QPixmap(str(p)) for p in talking_frames}
+                self.frames = [self._talking_pixmaps[p] for p in talking_frames]
                 self._frame_paths = talking_frames  # Store paths for lip sync matching
+                # Categorize frames for natural speaking animation
+                for p in talking_frames:
+                    name = p.name.lower()
+                    has_mouth = ("mouth" in name or "lips" in name or "open" in name or "closed" in name)
+                    has_eyes = ("looking" in name or "eyes" in name)
+                    if has_mouth:
+                        self._talking_mouth_paths.append(p)
+                    if has_eyes:
+                        self._talking_eye_paths.append(p)
+                    if "eyes closed" in name or "closed_eyes" in name or "half_eyes_closed" in name:
+                        self._talking_blink_paths.append(p)
+                    if has_eyes and not has_mouth:
+                        self._talking_eye_only_paths.append(p)
+                self._talking_misc_paths = [
+                    p for p in talking_frames
+                    if p not in self._talking_mouth_paths and p not in self._talking_eye_paths
+                ]
+                self.mouth_frames = [
+                    self._talking_pixmaps[p] for p in self._talking_mouth_paths
+                ] if self._talking_mouth_paths else self.frames[:]
+                # Build a mouth movement sequence based on names
+                closed = []
+                partial = []
+                open_mouth = []
+                for p in self._talking_mouth_paths:
+                    name = p.name.lower()
+                    if "closed" in name:
+                        closed.append(p)
+                    elif "partial" in name or "slight" in name:
+                        partial.append(p)
+                    elif "open" in name or "full" in name or "wide" in name:
+                        open_mouth.append(p)
+                if closed and partial and open_mouth:
+                    # Natural cycle: closed -> partial -> open -> partial -> closed
+                    self._mouth_sequence_paths = [
+                        closed[0], partial[0], open_mouth[0], partial[0], closed[0]
+                    ]
+                elif self._talking_mouth_paths:
+                    self._mouth_sequence_paths = self._talking_mouth_paths[:]
                 frame_names = [f.name for f in talking_frames]
                 print(f"✅ Loaded {len(self.frames)} talking frames from 'talking/' directory:")
                 for i, name in enumerate(frame_names, 1):
@@ -224,7 +291,9 @@ if PYQT5_AVAILABLE:
                     for frame_name in talking_sequence:
                         frame_path = frames_folder / frame_name
                         if frame_path.exists():
-                            self.frames.append(QPixmap(str(frame_path)))
+                            pix = QPixmap(str(frame_path))
+                            self.frames.append(pix)
+                            self.mouth_frames.append(pix)
             else:
                 # Fallback: try old location (main directory)
                 talking_sequence = [
@@ -235,13 +304,40 @@ if PYQT5_AVAILABLE:
                 for frame_name in talking_sequence:
                     frame_path = frames_folder / frame_name
                     if frame_path.exists():
-                        self.frames.append(QPixmap(str(frame_path)))
+                        pix = QPixmap(str(frame_path))
+                        self.frames.append(pix)
+                        self.mouth_frames.append(pix)
             
             # Load thinking animation sequence from thinking/ subdirectory
             self.thinking_frames = []
             if thinking_folder.exists():
+                # Prefer MP4/MOV/AVI if available (QtMultimedia)
+                video_candidates = []
+                if MULTIMEDIA_AVAILABLE:
+                    for ext in ("*.mp4", "*.mov", "*.avi"):
+                        video_candidates.extend(sorted(thinking_folder.glob(ext)))
+                if video_candidates:
+                    self.thinking_video = str(video_candidates[0])
+                    print(f"✅ Loaded thinking video: {Path(self.thinking_video).name}")
+                else:
+                    # Fallback to GIF
+                    gif_candidates = sorted(thinking_folder.glob("*.gif"))
+                    if gif_candidates:
+                        self.thinking_movie = QMovie(str(gif_candidates[0]))
+                        print(f"✅ Loaded thinking GIF: {Path(gif_candidates[0]).name}")
+
                 # Load .png files from thinking/ directory
                 thinking_frames = sorted(thinking_folder.glob("*.png"))
+                # Prefer eye-movement only frames for thinking (applies to all personas)
+                if thinking_frames:
+                    eye_only = []
+                    for p in thinking_frames:
+                        name = p.name.lower()
+                        if "looking" in name and "finger" not in name:
+                            eye_only.append(p)
+                    if eye_only:
+                        thinking_frames = eye_only
+                        print(f"✅ Using {len(thinking_frames)} eye-movement thinking frames")
                 if thinking_frames:
                     self.thinking_frames = [QPixmap(str(p)) for p in thinking_frames]
                     frame_names = [f.name for f in thinking_frames]
@@ -262,6 +358,7 @@ if PYQT5_AVAILABLE:
                 frame_paths = sorted(frames_folder.glob("*.png"))
                 if frame_paths:
                     self.frames = [QPixmap(str(p)) for p in frame_paths]
+                    self.mouth_frames = self.frames[:]
                     print(f"✅ Loaded {len(self.frames)} animation frames (fallback)")
             
             # Set idle frame
@@ -318,6 +415,8 @@ if PYQT5_AVAILABLE:
         
         def _on_start_speaking(self):
             """Called when TTS starts speaking."""
+            # Speaking overrides thinking state
+            self.is_thinking = False
             self.is_speaking = True
             self.current_frame = 0
             self.status_label.setText("🗣️ Speaking...")
@@ -349,6 +448,9 @@ if PYQT5_AVAILABLE:
         
         def _on_start_thinking(self):
             """Called when avatar starts thinking (retrieving/processing)."""
+            # Thinking should not show lip movement
+            self.is_speaking = False
+            self._lip_sync_data = None
             self.is_thinking = True
             self.current_frame = 0
             self.status_label.setText("🤔 Thinking...")
@@ -374,6 +476,10 @@ if PYQT5_AVAILABLE:
                     print(f"⚠️  Could not play thinking video: {e}")
                     self.video_widget.hide()
                     self.label.show()
+                    # Fallback to frame animation if video fails
+                    self.thinking_video = None
+                    if self.thinking_frames:
+                        print(f"🎬 [Thinking] Using {len(self.thinking_frames)} thinking frames (fallback)")
             # Handle GIF animation
             elif self.thinking_movie:
                 try:
@@ -382,6 +488,10 @@ if PYQT5_AVAILABLE:
                     print(f"🎬 [Thinking] Playing GIF animation")
                 except Exception as e:
                     print(f"⚠️  Could not play thinking GIF: {e}")
+                    # Fallback to frame animation if GIF fails
+                    self.thinking_movie = None
+                    if self.thinking_frames:
+                        print(f"🎬 [Thinking] Using {len(self.thinking_frames)} thinking frames (fallback)")
             # Handle frame-by-frame animation
             elif self.thinking_frames:
                 self.label.show()
@@ -501,13 +611,21 @@ if PYQT5_AVAILABLE:
                 return
             
             try:
-                # Start animation
-                self.is_speaking = True
-                self.current_frame = 0
-                self.status_label.setText("🗣️ Speaking...")
-                
-                start_time = time.time()
                 print(f"🔊 [TTS-Main] Speaking: '{text[:50]}...' " if len(text) > 50 else f"🔊 [TTS-Main] Speaking: '{text}'")
+                
+                def _start_speaking_visuals():
+                    self.is_speaking = True
+                    self.current_frame = 0
+                    self.status_label.setText("🗣️ Speaking...")
+                    self._talk_frame_counter = 0
+                    self._next_expression_at = random.randint(18, 26)
+                    # Update blink schedule based on words spoken
+                    words = [w for w in text.split() if w.strip()]
+                    self._blink_words_since += len(words)
+                    if self._blink_words_since >= self._next_blink_at:
+                        self._blink_until_time = time.time() + 0.12  # short blink
+                        self._blink_words_since = 0
+                        self._next_blink_at = random.randint(8, 10)
                 
                 if tts_engine:
                     # Use Piper TTS (high-quality neural TTS)
@@ -521,8 +639,28 @@ if PYQT5_AVAILABLE:
                         for audio_bytes in tts_engine.synthesize(text):
                             f.write(audio_bytes)
                     
+                    # Generate lip sync data if enabled (before playback)
+                    if settings.enable_lip_sync:
+                        try:
+                            from src.lip_sync import generate_lip_sync
+                            lip_sync_data = generate_lip_sync(temp_audio_path)
+                            if lip_sync_data:
+                                self._lip_sync_data = lip_sync_data
+                                print("✅ Lip sync data generated")
+                            else:
+                                self._lip_sync_data = None
+                        except Exception as e:
+                            print(f"⚠️  Lip sync error: {e}")
+                            self._lip_sync_data = None
+                    else:
+                        self._lip_sync_data = None
+                    
                     # Load and play audio
                     audio_data, sample_rate = sf.read(temp_audio_path)
+                    
+                    # Start visuals right before audio playback
+                    _start_speaking_visuals()
+                    self._lip_sync_start_time = time.time()
                     
                     # Play audio while processing Qt events for smooth animation
                     sd.play(audio_data, sample_rate)
@@ -534,23 +672,6 @@ if PYQT5_AVAILABLE:
                     
                     sd.wait()  # Wait for playback to finish
                     
-                    # Generate lip sync data if enabled (BEFORE deleting audio file)
-                    if settings.enable_lip_sync:
-                        try:
-                            from src.lip_sync import generate_lip_sync
-                            lip_sync_data = generate_lip_sync(temp_audio_path)
-                            if lip_sync_data:
-                                self._lip_sync_data = lip_sync_data
-                                self._lip_sync_start_time = start_time
-                                print("✅ Lip sync data generated")
-                            else:
-                                self._lip_sync_data = None
-                        except Exception as e:
-                            print(f"⚠️  Lip sync error: {e}")
-                            self._lip_sync_data = None
-                    else:
-                        self._lip_sync_data = None
-                    
                     # Clean up temp file (after lip sync processing)
                     try:
                         os.unlink(temp_audio_path)
@@ -560,9 +681,21 @@ if PYQT5_AVAILABLE:
                 elif tts_fallback:
                     # Fallback to pyttsx3
                     tts_fallback.say(text)
-                    while tts_fallback._inLoop:
-                        QApplication.processEvents()
-                    tts_fallback.runAndWait()
+                    # Start visuals right before playback
+                    _start_speaking_visuals()
+                    self._lip_sync_data = None
+                    # Non-blocking loop to keep UI/animation responsive
+                    try:
+                        tts_fallback.startLoop(False)
+                        while tts_fallback.isBusy():
+                            tts_fallback.iterate()
+                            QApplication.processEvents()
+                            time.sleep(0.01)
+                    finally:
+                        try:
+                            tts_fallback.endLoop()
+                        except Exception:
+                            pass
                 
                 elapsed = time.time() - start_time
                 print(f"🔊 [TTS-Main] Done in {elapsed:.2f}s")
@@ -585,11 +718,120 @@ if PYQT5_AVAILABLE:
         def update_frame(self):
             """Update animation frame (called by timer). Cycles through ALL frames."""
             if self.is_speaking and self.frames:
-                # Talking animation - cycles through ALL frames in self.frames
-                frame = self.frames[self.current_frame]
-                self.label.setPixmap(frame.scaled(280, 280, Qt.KeepAspectRatio, Qt.SmoothTransformation))
-                # Cycle through all frames: 0, 1, 2, ..., len-1, then back to 0
-                self.current_frame = (self.current_frame + 1) % len(self.frames)
+                self._talk_frame_counter += 1
+                def _normalize_name(value: str) -> str:
+                    return value.lower().replace(" ", "_").replace("-", "_")
+
+                def _select_talking_frame(frame_key: Optional[str], prefer_closed: bool):
+                    if not getattr(self, "_frame_paths", None):
+                        return None
+                    # Build matching keys for looser mouth matching
+                    keys = []
+                    if frame_key:
+                        keys.append(frame_key)
+                        keys.append(_normalize_name(frame_key))
+                        if "open" in frame_key:
+                            keys.extend(["mouth_open", "partial_open_mouth", "full_mouth_open"])
+                        if "partial" in frame_key:
+                            keys.extend(["partial_open_mouth", "mouth_open"])
+                        if "closed" in frame_key:
+                            keys.extend(["mouth_closed", "closed"])
+                    # Split into eye-closed vs eye-open candidates
+                    closed = []
+                    open_eyes = []
+                    for p in self._frame_paths:
+                        name = p.name.lower()
+                        name_norm = _normalize_name(name)
+                        if keys:
+                            if not any(k in name or k in name_norm for k in keys):
+                                continue
+                        if "eyes closed" in name or "closed_eyes" in name or "half_eyes_closed" in name:
+                            closed.append(p)
+                        else:
+                            open_eyes.append(p)
+                    if prefer_closed and closed:
+                        return closed[0]
+                    if not prefer_closed and open_eyes:
+                        return open_eyes[0]
+                    # Fallbacks
+                    if open_eyes:
+                        return open_eyes[0]
+                    if closed:
+                        return closed[0]
+                    # Last resort: any mouth/lips frame
+                    for p in self._frame_paths:
+                        name = p.name.lower()
+                        if "mouth" in name or "lips" in name:
+                            return p
+                    return None
+
+                def _pick_expression_frame():
+                    if self._talking_eye_only_paths:
+                        p = self._talking_eye_only_paths[self._eye_index % len(self._talking_eye_only_paths)]
+                        self._eye_index += 1
+                        return p
+                    if self._talking_eye_paths:
+                        p = self._talking_eye_paths[self._eye_index % len(self._talking_eye_paths)]
+                        self._eye_index += 1
+                        return p
+                    if self._talking_misc_paths:
+                        p = self._talking_misc_paths[self._misc_index % len(self._talking_misc_paths)]
+                        self._misc_index += 1
+                        return p
+                    return None
+
+                should_blink = time.time() < self._blink_until_time
+                expression_due = self._talk_frame_counter >= self._next_expression_at
+
+                # Occasional eye/expression frame for natural talking
+                if expression_due:
+                    expr_path = _pick_expression_frame()
+                    if expr_path and expr_path in self._talking_pixmaps:
+                        frame = self._talking_pixmaps[expr_path]
+                        self.label.setPixmap(frame.scaled(280, 280, Qt.KeepAspectRatio, Qt.SmoothTransformation))
+                        self._talk_frame_counter = 0
+                        self._next_expression_at = random.randint(18, 26)
+                        return
+                # Talking animation - prefer lip sync if available
+                if self._lip_sync_data and getattr(self, "_frame_paths", None):
+                    try:
+                        from src.lip_sync import get_mouth_shape_at_time, map_mouth_shape_to_frame
+                        elapsed = time.time() - self._lip_sync_start_time
+                        mouth_shape = get_mouth_shape_at_time(self._lip_sync_data, elapsed)
+                        frame_key = map_mouth_shape_to_frame(mouth_shape)
+                        matched = _select_talking_frame(frame_key, should_blink)
+                        if matched:
+                            frame = self._talking_pixmaps.get(matched) or QPixmap(str(matched))
+                            self.label.setPixmap(frame.scaled(280, 280, Qt.KeepAspectRatio, Qt.SmoothTransformation))
+                        else:
+                            # Fallback to cycling if no match
+                            frame = self.frames[self.current_frame]
+                            self.label.setPixmap(frame.scaled(280, 280, Qt.KeepAspectRatio, Qt.SmoothTransformation))
+                            self.current_frame = (self.current_frame + 1) % len(self.frames)
+                    except Exception:
+                        # Fallback to cycling on any lip sync error
+                        frame = self.frames[self.current_frame]
+                        self.label.setPixmap(frame.scaled(280, 280, Qt.KeepAspectRatio, Qt.SmoothTransformation))
+                        self.current_frame = (self.current_frame + 1) % len(self.frames)
+                else:
+                    # Talking animation without lip sync: cycle mouth frames
+                    frames = self.mouth_frames if getattr(self, "mouth_frames", None) else self.frames
+                    if self._mouth_sequence_paths and self._talking_pixmaps:
+                        seq = self._mouth_sequence_paths
+                        p = seq[self.current_frame % len(seq)]
+                        frame = self._talking_pixmaps.get(p)
+                        if frame:
+                            self.label.setPixmap(frame.scaled(280, 280, Qt.KeepAspectRatio, Qt.SmoothTransformation))
+                            self.current_frame = (self.current_frame + 1) % len(seq)
+                            return
+                    if frames:
+                        frame = frames[self.current_frame % len(frames)]
+                        self.label.setPixmap(frame.scaled(280, 280, Qt.KeepAspectRatio, Qt.SmoothTransformation))
+                        self.current_frame = (self.current_frame + 1) % len(frames)
+                    else:
+                        frame = self.frames[self.current_frame]
+                        self.label.setPixmap(frame.scaled(280, 280, Qt.KeepAspectRatio, Qt.SmoothTransformation))
+                        self.current_frame = (self.current_frame + 1) % len(self.frames)
             elif self.is_thinking:
                 # Thinking animation - video/GIF handled separately, frames handled here
                 if self.thinking_frames:

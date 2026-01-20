@@ -181,3 +181,4 @@ def map_mouth_shape_to_frame(mouth_shape: str) -> str:
     """
     return MOUTH_SHAPE_MAP.get(mouth_shape, "mouth_closed")
 
+

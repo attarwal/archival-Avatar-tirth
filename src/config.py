@@ -56,6 +56,7 @@ class Settings(BaseSettings):
     
     # Application Settings
     debug: bool = False
+    audio_debug: bool = False
     log_level: str = "INFO"
 
     class Config:

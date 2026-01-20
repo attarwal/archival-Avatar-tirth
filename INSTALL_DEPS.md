@@ -42,3 +42,4 @@ The code has fallbacks built in:
 
 So the application will work even if some packages are missing, but performance will be better with all packages installed.
 
+

@@ -142,7 +142,7 @@ def record_audio_continuous(silence_duration: float = 0.5, chunk_duration: float
             print("⚠️  Silero VAD not available, falling back to energy-based detection")
             print("   Install with: pip install silero-vad")
         except Exception as e:
-            print(f"⚠️  Could not load Silero VAD: {e}, using energy-based detection")
+            print(f"⚠️  VAD initialization error: {e}")
     
     sample_rate = 16000  # Whisper uses 16kHz
     chunk_samples = int(chunk_duration * sample_rate)
@@ -204,13 +204,27 @@ def record_audio_continuous(silence_duration: float = 0.5, chunk_duration: float
             # Check for voice activity - use Silero VAD if available, else fallback to energy-based
             if vad_model is not None:
                 try:
-                    # Silero VAD expects (samples,) shape and sample rate
+                    # Silero VAD expects torch Tensor, not numpy array
                     chunk_flat = chunk.flatten()
-                    # Silero VAD works on chunks, returns probability
-                    speech_prob = vad_model(chunk_flat, sample_rate)
-                    is_speaking = speech_prob >= settings.vad_threshold
+                    _log_audio_stats("vad_chunk", chunk_flat, sample_rate)
+                    # Convert numpy array to torch tensor if needed
+                    try:
+                        import torch
+                        if isinstance(chunk_flat, np.ndarray):
+                            chunk_tensor = torch.from_numpy(chunk_flat).float()
+                        else:
+                            chunk_tensor = chunk_flat
+                        # Silero VAD works on chunks, returns probability
+                        speech_prob = vad_model(chunk_tensor, sample_rate)
+                        # Extract scalar if it's a tensor
+                        if hasattr(speech_prob, 'item'):
+                            speech_prob = speech_prob.item()
+                        is_speaking = speech_prob >= settings.vad_threshold
+                    except ImportError:
+                        # torch not available, fall back to energy-based
+                        raise ImportError("torch not available for Silero VAD")
                 except Exception as e:
-                    # Fallback to energy-based if VAD fails
+                    # Silently fall back to energy-based VAD (don't spam logs)
                     is_speaking = detect_voice_activity(
                         chunk.flatten(), 
                         adaptive_threshold=adaptive_threshold,
@@ -218,8 +232,10 @@ def record_audio_continuous(silence_duration: float = 0.5, chunk_duration: float
                     )
             else:
                 # Energy-based fallback
+                chunk_flat = chunk.flatten()
+                _log_audio_stats("vad_chunk", chunk_flat, sample_rate)
                 is_speaking = detect_voice_activity(
-                    chunk.flatten(), 
+                    chunk_flat,
                     adaptive_threshold=adaptive_threshold,
                     recent_speech_energy=recent_speech_energy
                 )
@@ -273,32 +289,27 @@ def record_audio_continuous(silence_duration: float = 0.5, chunk_duration: float
     
     # Concatenate all chunks
     audio_data = np.concatenate(audio_chunks, axis=0)
-    
+
     # Ensure float32 format and proper shape
     if audio_data.dtype != np.float32:
         audio_data = audio_data.astype(np.float32)
-    
-    # Normalize if needed
-    if audio_data.max() > 1.0:
-        audio_data = audio_data / 32768.0
-    
+
+    # Normalize if needed (protect against int16-style range)
+    max_abs = np.max(np.abs(audio_data)) if audio_data.size else 0.0
+    if max_abs > 1.0:
+        if max_abs > 1.5:
+            audio_data = audio_data / 32768.0
+        else:
+            audio_data = audio_data / max_abs
+
     # Return audio data directly (no temp file)
     return audio_data
 
 
 def detect_attention_seeking_sound(audio_chunk: np.ndarray, recent_energy_history: list = None) -> bool:
     """
-    IMPROVEMENT #1: Sound-based wake detection (not text-based).
     Detects if audio sounds like someone trying to get attention.
-    
     Humans respond to attention-seeking sounds, not perfect transcription.
-    
-    Args:
-        audio_chunk: Audio data chunk
-        recent_energy_history: Recent energy levels for context
-        
-    Returns:
-        True if audio sounds like attention-seeking (e.g., "hey", "hi", calling out)
     """
     # Calculate energy and patterns
     energy = np.sqrt(np.mean(audio_chunk ** 2))
@@ -323,6 +334,106 @@ def detect_attention_seeking_sound(audio_chunk: np.ndarray, recent_energy_histor
     is_attention_seeking = has_energy and (has_speech_like_pattern or has_variation)
     
     return is_attention_seeking
+
+
+def _log_audio_stats(name: str, audio: np.ndarray, sample_rate: int):
+    """Debug helper: log basic audio stats."""
+    # Only log when debug is enabled
+    try:
+        if not (settings.debug or settings.audio_debug):
+            return
+    except Exception:
+        pass
+    if audio is None:
+        print(f"🔎 {name}: audio is None")
+        return
+    finite_mask = np.isfinite(audio)
+    rms = float(np.sqrt(np.mean(audio ** 2))) if audio.size else 0.0
+    print(
+        f"🔎 {name}: sr={sample_rate}, dtype={audio.dtype}, shape={audio.shape}, "
+        f"len_s={audio.size / sample_rate if sample_rate else 0:.3f}, "
+        f"min={float(np.min(audio)) if audio.size else 0:.4f}, "
+        f"max={float(np.max(audio)) if audio.size else 0:.4f}, "
+        f"rms={rms:.4f}, finite={finite_mask.all()}, nans={np.isnan(audio).any()}, infs={np.isinf(audio).any()}"
+    )
+
+
+def _validate_and_prepare_audio(
+    audio: np.ndarray,
+    sample_rate: int,
+    target_sr: int = 16000,
+    context: str = "wake"
+) -> Tuple[Optional[np.ndarray], int]:
+    """
+    Validate and normalize audio before transcription.
+    Ensures: mono, float32, finite, scaled to [-1, 1], resampled to target_sr.
+    """
+    if audio is None or audio.size == 0:
+        print(f"⚠️  {context}: empty audio buffer, skipping transcription")
+        return None, sample_rate
+
+    # Remove leading/trailing silence check? keep simple
+    # Ensure float32
+    if not np.issubdtype(audio.dtype, np.floating):
+        audio = audio.astype(np.float32)
+    else:
+        audio = audio.astype(np.float32, copy=False)
+
+    # Ensure mono
+    if audio.ndim > 1:
+        audio = np.mean(audio, axis=1)
+
+    # Handle int16-style scaling if values look like int range
+    if audio.size and np.max(np.abs(audio)) > 1.5:  # likely int16
+        audio = audio / 32768.0
+
+    # Replace NaN/Inf
+    if not np.isfinite(audio).all():
+        print(f"⚠️  {context}: found NaN/Inf, replacing with zeros")
+        audio = np.nan_to_num(audio, nan=0.0, posinf=0.0, neginf=0.0)
+
+    # Scale/clamp
+    max_abs = np.max(np.abs(audio)) if audio.size else 0.0
+    if max_abs > 1.0:
+        audio = np.clip(audio, -1.0, 1.0)
+
+
+    # Resample if needed (simple linear resample to avoid introducing NaNs)
+    if sample_rate != target_sr and sample_rate > 0:
+        try:
+            import numpy as _np
+            orig_len = audio.shape[0]
+            target_len = int(orig_len * target_sr / sample_rate)
+            if target_len <= 0:
+                raise ValueError("target_len<=0")
+            x_old = _np.linspace(0, 1, orig_len, endpoint=False)
+            x_new = _np.linspace(0, 1, target_len, endpoint=False)
+            audio = _np.interp(x_new, x_old, audio).astype(_np.float32)
+            sample_rate = target_sr
+        except Exception as e:
+            print(f"⚠️  {context}: resample failed ({e}), keeping original sr={sample_rate}")
+
+    if audio is None or audio.size == 0:
+        print(f"⚠️  {context}: audio empty after validation")
+        return None, sample_rate
+    
+    # Final validation: ensure no NaN/Inf and minimum RMS to prevent faster-whisper warnings
+    if not np.isfinite(audio).all():
+        print(f"⚠️  {context}: audio still contains NaN/Inf after cleaning")
+        return None, sample_rate
+    
+    # Check RMS - if audio is too quiet, it can cause numerical issues in faster-whisper
+    rms = np.sqrt(np.mean(audio ** 2)) if audio.size else 0.0
+    if rms < 1e-6:  # Extremely quiet audio
+        print(f"⚠️  {context}: audio too quiet (RMS={rms:.2e}), skipping to prevent numerical errors")
+        return None, sample_rate
+    
+    # Ensure audio is not all zeros (can cause divide-by-zero in mel spectrogram)
+    if np.allclose(audio, 0.0, atol=1e-8):
+        print(f"⚠️  {context}: audio is all zeros, skipping")
+        return None, sample_rate
+
+    return audio.astype(np.float32, copy=False), sample_rate
 
 
 def detect_wake_word(active_persona_keys: list = None, max_wait_time: float = 30.0) -> Tuple[bool, str, Optional[np.ndarray]]:
@@ -369,7 +480,7 @@ def detect_wake_word(active_persona_keys: list = None, max_wait_time: float = 30
         },
         "kant": {
             "exact": ["hey immanuel", "hey kant"],
-            "fuzzy": ["immanuel", "emmanuel", "kant"],
+            "fuzzy": ["immanuel", "emmanuel", "manuel", "manual", "kant"],
             "attention_words": ["hey", "hi", "hello"]
         },
     }
@@ -386,9 +497,29 @@ def detect_wake_word(active_persona_keys: list = None, max_wait_time: float = 30
             all_wake_words[word] = p_key
         for name in patterns["fuzzy"]:
             all_fuzzy_names[name.lower()] = p_key
+    # Extra fuzzy aliases for Alexis specifically
+    all_fuzzy_names.update({
+        "lexus": "tocqueville",
+        "alexa": "tocqueville",
+        "alex": "tocqueville",
+        "alice": "tocqueville",
+        "manual": "kant",
+        "manuel": "kant",
+    })
     
     # Get display wake words (first one from each active persona)
-    display_wake_words = [wake_word_map.get(k, ["hey"])[0] for k in (active_persona_keys or list(wake_word_map.keys()))]
+    # Handle nested wake_word_map structure
+    display_wake_words = []
+    for k in (active_persona_keys or list(wake_word_map.keys())):
+        if k in wake_word_map:
+            # Get first exact wake word from nested structure
+            patterns = wake_word_map[k]
+            if patterns.get("exact") and len(patterns["exact"]) > 0:
+                display_wake_words.append(patterns["exact"][0])
+            else:
+                display_wake_words.append("hey")
+        else:
+            display_wake_words.append("hey")
     
     try:
         import sounddevice as sd
@@ -400,13 +531,15 @@ def detect_wake_word(active_persona_keys: list = None, max_wait_time: float = 30
         import soundfile as sf
     
     sample_rate = 16000
-    chunk_duration = 1.5  # Check every 1.5 seconds (faster, less likely to cut off words)
+    # Faster chunking but with minimum commit window handled below
+    chunk_duration = 0.3
     chunk_samples = int(chunk_duration * sample_rate)
     max_chunks = int(max_wait_time / chunk_duration)
     
     # Buffer to handle wake words split across chunks
     audio_buffer = []
     buffer_max_chunks = 3  # Keep last 3 chunks in buffer
+    phrase_chunks = []
     potential_hey_detected = False  # Track if we detected "hey" in previous chunk
     hey_chunk_buffer = []  # Store chunks after "hey" detection
     
@@ -434,8 +567,10 @@ def detect_wake_word(active_persona_keys: list = None, max_wait_time: float = 30
     # IMPROVEMENT #2: Minimum listening commitment
     # Track when speech starts - commit to listening for minimum time
     speech_start_time = None
-    min_listening_duration = 1.5  # Commit to listening for at least 1.5 seconds once speech starts
+    min_listening_duration = 1.3  # commit window after speech starts
+    required_silence_after = 0.7  # need this silence to stop after commit window
     recent_energy_history = []  # For sound-based detection
+    last_voice_time = None
     
     # IMPROVEMENT #4: Visual feedback callback (will be set by caller if needed)
     visual_feedback_callback = None
@@ -446,6 +581,9 @@ def detect_wake_word(active_persona_keys: list = None, max_wait_time: float = 30
             chunk, _ = stream.read(chunk_samples)
             chunk_flat = chunk.flatten()
             current_time = time.time()
+            
+            # VAD sanity log before any voice activity checks
+            _log_audio_stats("wake_vad_chunk", chunk_flat, sample_rate)
             
             # IMPROVEMENT #1: Sound-based detection first
             # Check if this sounds like attention-seeking (before transcription)
@@ -460,19 +598,28 @@ def detect_wake_word(active_persona_keys: list = None, max_wait_time: float = 30
             if is_attention_seeking and speech_start_time is None:
                 speech_start_time = current_time
                 print("👂 Detected attention-seeking sound...")
+                phrase_chunks = []
             
             # IMPROVEMENT #2: Don't stop listening just because of short pause
             # Continue listening if we're within minimum commitment period
             if speech_start_time is not None:
                 elapsed = current_time - speech_start_time
                 if elapsed < min_listening_duration:
-                    # Still in minimum commitment period - keep listening even if pause detected
                     is_attention_seeking = True
+                # Track last voice time
+                if detect_voice_activity(chunk_flat):
+                    last_voice_time = current_time
+                # Stop if enough silence after commit window
+                if last_voice_time and elapsed >= min_listening_duration:
+                    if (current_time - last_voice_time) >= required_silence_after:
+                        is_attention_seeking = False  # allow break conditions below
             
             # Add to buffer (for handling split wake words)
             audio_buffer.append(chunk)
             if len(audio_buffer) > buffer_max_chunks:
                 audio_buffer.pop(0)
+            if speech_start_time is not None:
+                phrase_chunks.append(chunk)
             
             # If we detected "hey" in previous chunk, add this chunk to the "hey" buffer
             if potential_hey_detected:
@@ -485,34 +632,52 @@ def detect_wake_word(active_persona_keys: list = None, max_wait_time: float = 30
             should_transcribe = is_attention_seeking or (speech_start_time is not None and 
                                                          (current_time - speech_start_time) < min_listening_duration)
             
-            # Check if there's any voice activity (for transcription trigger)
-            if should_transcribe and detect_voice_activity(chunk_flat):
-                # Always try transcribing combined buffered audio first (handles split wake words better)
-                text = ""
-                combined_audio = None
-                
-                if potential_hey_detected:
-                    # Combine "hey" chunk(s) with current chunk(s)
-                    if len(hey_chunk_buffer) > 0:
-                        # Combine stored "hey" chunk with current buffered chunks
-                        all_chunks = hey_chunk_buffer + audio_buffer[-1:]  # "hey" chunk + current chunk
-                        combined_audio = np.concatenate(all_chunks, axis=0)
-                    else:
-                        # Fallback: use current buffer
-                        combined_audio = np.concatenate(audio_buffer[-2:], axis=0) if len(audio_buffer) >= 2 else chunk
-                elif len(audio_buffer) >= 2:
-                    # Combine last 2-3 chunks to catch split wake words
-                    combined_audio = np.concatenate(audio_buffer[-2:], axis=0)
-                else:
-                    combined_audio = chunk
-                
+            # Decide if we have enough audio to try transcription
+            if should_transcribe and speech_start_time is not None:
+                elapsed = current_time - speech_start_time
+                silence_after = (current_time - last_voice_time) if last_voice_time else None
+                ready_to_transcribe = False
+                if elapsed >= min_listening_duration:
+                    if silence_after is not None and silence_after >= required_silence_after:
+                        ready_to_transcribe = True
+                    elif elapsed >= (min_listening_duration + 0.3):
+                        ready_to_transcribe = True
+
+                if ready_to_transcribe:
+                    # Build phrase from the full attention segment
+                    if len(phrase_chunks) == 0:
+                        continue
+                    combined_audio = np.concatenate(phrase_chunks, axis=0)
+                    min_samples = int(min_listening_duration * sample_rate)
+                    if combined_audio.shape[0] < min_samples:
+                        speech_start_time = None
+                        last_voice_time = None
+                        phrase_chunks = []
+                        potential_hey_detected = False
+                        hey_chunk_buffer = []
+                        continue
+                    text = ""
+
+                if not ready_to_transcribe:
+                    continue
+
                 try:
-                    # Use faster-whisper or openai-whisper for transcription
-                    audio_flat = combined_audio.flatten()
-                    if audio_flat.dtype != np.float32:
-                        audio_flat = audio_flat.astype(np.float32)
-                    if audio_flat.max() > 1.0:
-                        audio_flat = audio_flat / 32768.0
+                    # Validate/clean audio before transcription
+                    audio_flat, validated_sr = _validate_and_prepare_audio(
+                        combined_audio.flatten(),
+                        sample_rate,
+                        target_sr=16000,
+                        context="wake"
+                    )
+                    if audio_flat is None:
+                        # Reset phrase to avoid repeated tiny transcriptions
+                        speech_start_time = None
+                        last_voice_time = None
+                        phrase_chunks = []
+                        potential_hey_detected = False
+                        hey_chunk_buffer = []
+                        continue
+                    _log_audio_stats("wake_chunk", audio_flat, validated_sr)
                     
                     # Check if it's faster-whisper or openai-whisper
                     if hasattr(model, 'transcribe') and callable(getattr(model, 'transcribe', None)):
@@ -533,8 +698,12 @@ def detect_wake_word(active_persona_keys: list = None, max_wait_time: float = 30
                         result = model.transcribe(audio_flat, language="en", temperature=0.0, beam_size=5)
                         text = result["text"].strip().lower()
                     
-                    if len(audio_buffer) >= 2 or potential_hey_detected:
-                        print(f"🔍 (using buffered audio)")
+                    # Reset phrase buffers after transcription attempt
+                    speech_start_time = None
+                    last_voice_time = None
+                    phrase_chunks = []
+                    potential_hey_detected = False
+                    hey_chunk_buffer = []
                     
                     # Normalize text - remove punctuation and extra spaces
                     import re
@@ -613,7 +782,7 @@ def detect_wake_word(active_persona_keys: list = None, max_wait_time: float = 30
                         # Handle common transcription errors
                         name_variations = {
                             "alexis": ["alexes", "alexus", "alexi", "a lxs", "a-l-x's", "alex"],
-                            "immanuel": ["immanuel", "emmanuel", "emanuel", "immanuell", "emanuell"],
+                            "immanuel": ["immanuel", "emmanuel", "emanuel", "immanuell", "emanuell", "manuel", "manual"],
                             "kant": ["kant", "cant", "kantt"],
                             "weber": ["weber", "webber"],
                             "tocqueville": ["tocqueville", "tocquevill", "tocquevile"],
@@ -666,7 +835,7 @@ def detect_wake_word(active_persona_keys: list = None, max_wait_time: float = 30
                                             if visual_feedback_callback:
                                                 try:
                                                     visual_feedback_callback(detected_persona)
-                                                except:
+                                                except Exception:
                                                     pass
                                             print(f"\n✅ Wake word detected: '{wake_word}' (matched '{words[i]}' as '{wake_parts[1]}') → {detected_persona}")
                                             return_chunk = combined_audio if combined_audio is not None else chunk
@@ -685,7 +854,7 @@ def detect_wake_word(active_persona_keys: list = None, max_wait_time: float = 30
                                         if visual_feedback_callback:
                                             try:
                                                 visual_feedback_callback(detected_persona)
-                                            except:
+                                            except Exception:
                                                 pass
                                         print(f"\n✅ Wake word detected: '{wake_word}' → {detected_persona}")
                                         return_chunk = combined_audio if combined_audio is not None else chunk
@@ -701,7 +870,7 @@ def detect_wake_word(active_persona_keys: list = None, max_wait_time: float = 30
                                     if visual_feedback_callback:
                                         try:
                                             visual_feedback_callback(detected_persona)
-                                        except:
+                                        except Exception:
                                             pass
                                     print(f"\n✅ Wake word detected: '{wake_word}' → {detected_persona}")
                                     return_chunk = combined_audio if combined_audio is not None else chunk
@@ -731,7 +900,7 @@ def detect_wake_word(active_persona_keys: list = None, max_wait_time: float = 30
                                     if visual_feedback_callback:
                                         try:
                                             visual_feedback_callback(detected_persona)
-                                        except:
+                                        except Exception:
                                             pass
                                     print(f"\n✅ Wake word detected (fuzzy): '{word}' ≈ '{fuzzy_name}' → {detected_persona}")
                                     return_chunk = combined_audio if combined_audio is not None else chunk
@@ -774,9 +943,13 @@ def detect_wake_word(active_persona_keys: list = None, max_wait_time: float = 30
                             hey_chunk_buffer = []
                         
                 except Exception as e:
-                    # If transcription fails, continue listening
                     print(f"⚠️  Transcription error: {e}")
-                    pass
+                    speech_start_time = None
+                    last_voice_time = None
+                    phrase_chunks = []
+                    potential_hey_detected = False
+                    hey_chunk_buffer = []
+                    continue
             
             # Small visual feedback (every 5 chunks = 10 seconds)
             if chunk_num % 5 == 0 and chunk_num > 0:
@@ -821,33 +994,32 @@ def transcribe_audio(audio_data: np.ndarray, sample_rate: int = 16000) -> str:
     
     model = transcribe_audio._model
     
-    # Ensure audio is in correct format
-    if audio_data.dtype != np.float32:
-        audio_data = audio_data.astype(np.float32)
-    
-    # Ensure mono
-        if len(audio_data.shape) > 1:
-            audio_data = np.mean(audio_data, axis=1)
-    
-    # Normalize if needed
-    if audio_data.max() > 1.0:
-        audio_data = audio_data / 32768.0
+    # Validate/prepare audio
+    audio_data, sample_rate = _validate_and_prepare_audio(audio_data, sample_rate, target_sr=16000, context="transcribe")
+    if audio_data is None:
+        raise RuntimeError("Invalid audio data for transcription")
+    _log_audio_stats("transcribe_input", audio_data, sample_rate)
     
     # Transcribe using faster-whisper or openai-whisper
     try:
-        # Check if it's faster-whisper or openai-whisper
-        if hasattr(model, 'transcribe') and not hasattr(model.transcribe, '__self__'):
-            # faster-whisper - transcribe returns (segments, info)
-            segments, info = model.transcribe(audio_data, beam_size=5, language="en")
+        # Check if it's faster-whisper (WhisperModel) or openai-whisper
+        # faster-whisper's WhisperModel.transcribe() returns (segments, info) tuple
+        # openai-whisper's transcribe() returns a dict
+        try:
+            # Try faster-whisper API first (returns tuple)
+            segments, info = model.transcribe(audio_data, beam_size=5, language="en", vad_filter=False)
             # Concatenate segments
             text_parts = []
             for segment in segments:
                 text_parts.append(segment.text)
             text = " ".join(text_parts).strip()
-        else:
-            # openai-whisper fallback - transcribe returns dict
+        except (TypeError, ValueError):
+            # If that fails, try openai-whisper API (returns dict)
             result = model.transcribe(audio_data, language="en")
-            text = result["text"].strip()
+            if isinstance(result, dict):
+                text = result["text"].strip()
+            else:
+                raise RuntimeError(f"Unexpected transcription result type: {type(result)}")
     except Exception as e:
         raise RuntimeError(f"Transcription failed: {e}")
     
@@ -876,7 +1048,7 @@ def listen_for_question(active_persona_keys: list = None, require_wake_word: boo
         detected, detected_persona, wake_word_chunk = detect_wake_word(active_persona_keys)
         if not detected:
             print("⚠️  Wake word not detected")
-            return "", active_persona_keys[0] if active_persona_keys else "tocqueville"
+            return "", ""
         
         print(f"✅ Wake word detected for {detected_persona}")
         
@@ -907,7 +1079,7 @@ def listen_for_question(active_persona_keys: list = None, require_wake_word: boo
             }
             wake_words = wake_word_map.get(detected_persona.lower(), ["hey alexis"])
             
-            question_lower = question.lower()
+            question_lower = question.lower().strip()
             for wake_word in wake_words:
                 if question_lower.startswith(wake_word):
                     # Remove wake word and clean up
@@ -915,8 +1087,16 @@ def listen_for_question(active_persona_keys: list = None, require_wake_word: boo
                     # Remove any leading punctuation or whitespace
                     question = question.lstrip(".,!?;: ")
                     break
+            # If it's still just a wake word or a short attention phrase, treat as empty
+            question_clean = question.lower().strip(".,!?;: ").strip()
+            attention_only = {"hey", "hi", "hello"}
+            if question_clean in attention_only or question_clean in wake_words or len(question_clean.split()) == 0:
+                question = ""
         
-        print(f"💬 You said: {question}")
+        if question:
+            print(f"💬 You said: {question}")
+        else:
+            print("💬 You said: [wake word only]")
     else:
         print("⚠️  No speech detected. Try speaking louder or closer to the microphone.")
     
@@ -925,6 +1105,23 @@ def listen_for_question(active_persona_keys: list = None, require_wake_word: boo
 
 # Global variable to store selected voice ID
 _selected_voice_id = None
+
+# Phrases that should end active conversation and return to wake word listening
+GOODBYE_PHRASES = [
+    "thank you", "thanks", "thankyou", "thanks a lot", "thanks so much",
+    "okay thanks", "ok thanks", "okay thank you", "ok thank you",
+    "alright thanks", "alright thank you", "cool thanks", "great thanks",
+    "appreciate it", "much appreciated", "appreciate that",
+    "okay bye", "ok bye", "bye", "goodbye", "see you", "see ya", "catch you later",
+    "talk to you later", "talk later", "later",
+    "that's all", "thats all", "that's it", "thats it", "all done", "we're done"
+]
+
+def is_goodbye_phrase(text: str) -> bool:
+    if not text:
+        return False
+    lowered = text.lower().strip()
+    return any(phrase in lowered for phrase in GOODBYE_PHRASES)
 
 # Global flag to prevent listening during TTS (prevents audio feedback loop)
 _is_speaking = False
@@ -955,14 +1152,26 @@ def get_and_speak_response(question: str, persona_key: str = "tocqueville", avat
     
     # Stream response and speak as we get it (like real conversation)
     try:
+        # Start thinking animation during retrieval
+        if avatar_window:
+            avatar_window.start_thinking()
+        elif AVATAR_AVAILABLE:
+            avatar_start_thinking()
         full_answer = ""
         sentence_buffer = ""
         import re
+        thinking_stopped = False
         
         # Start speaking as soon as we have a sentence
         for chunk in synthesize_answer_streaming(question, persona, mode="avatar"):
             full_answer += chunk
             sentence_buffer += chunk
+            if not thinking_stopped:
+                if avatar_window:
+                    avatar_window.stop_thinking()
+                elif AVATAR_AVAILABLE:
+                    avatar_stop_thinking()
+                thinking_stopped = True
             
             # When we have a complete sentence (ends with . ! ?), speak it immediately
             sentences = re.split(r'([.!?]\s+)', sentence_buffer)
@@ -1004,14 +1213,19 @@ def get_and_speak_response(question: str, persona_key: str = "tocqueville", avat
         print(f"\n✅ {persona_name} finished speaking.")
         
     except Exception as e:
-        # Make sure flag is reset on error
         _is_speaking = False
         # Make sure avatar stops on error
         if avatar_window:
             avatar_window.signals.stop_speaking.emit()
         elif AVATAR_AVAILABLE:
             avatar_stop_speaking()
+        # Stop thinking animation on error
+        if avatar_window:
+            avatar_window.stop_thinking()
+        elif AVATAR_AVAILABLE:
+            avatar_stop_thinking()
         
+        # Check if it's an Ollama connection error
         # Check if it's an Ollama connection error
         error_str = str(e).lower()
         if "connection refused" in error_str or "ollama" in error_str:
@@ -1024,6 +1238,126 @@ def get_and_speak_response(question: str, persona_key: str = "tocqueville", avat
     finally:
         # Always reset speaking flag when done (allows wake word detection to resume)
         _is_speaking = False
+
+
+def speak_direct(text: str, avatar_window=None):
+    """Speak a short acknowledgement without invoking the LLM."""
+    if not text:
+        return
+    try:
+        if avatar_window:
+            avatar_window._speaking_complete.clear()
+            avatar_window.signals.speak_text.emit(text, _selected_voice_id or "")
+            avatar_window._speaking_complete.wait(timeout=30)
+        elif AVATAR_AVAILABLE:
+            avatar_speak_text(text, _selected_voice_id or "")
+        else:
+            from src.tts.synthesizer import speak_text
+            speak_text(text, voice_gender="male", voice_id=_selected_voice_id, use_gtts=False)
+    except Exception as e:
+        print(f"⚠️  Direct speak error: {e}")
+
+
+def _format_debate_history(history: list, max_items: int = 6) -> str:
+    if not history:
+        return "None."
+    trimmed = history[-max_items:]
+    lines = [f"- {h['persona_name']}: {h['text'].strip()}" for h in trimmed]
+    return "\n".join(lines)
+
+
+def extract_debate_topic(text: str) -> str:
+    if not text:
+        return ""
+    lowered = text.lower().strip()
+    prefixes = [
+        "debate on",
+        "debate about",
+        "have a debate on",
+        "have a debate about",
+        "let's debate",
+        "lets debate",
+        "debate",
+    ]
+    for prefix in prefixes:
+        if lowered.startswith(prefix):
+            return text[len(prefix):].strip(" :,-")
+    if "debate on" in lowered:
+        return text.lower().split("debate on", 1)[1].strip(" :,-")
+    if "debate about" in lowered:
+        return text.lower().split("debate about", 1)[1].strip(" :,-")
+    return ""
+
+
+def generate_debate_response(topic: str, persona_key: str, history: list) -> str:
+    """Generate a debate response using persona sources plus debate history."""
+    from src.rag.prompts import get_persona_template
+    from src.rag.retriever import retrieve
+    from src.rag.llm_client import call_llm
+    
+    persona_name = PERSONAS[persona_key]["name"]
+    system_prompt = get_persona_template(persona_key)
+    hits = retrieve(topic, persona_key=persona_key, k=3)
+    context = "\n\n".join([h[0][:400] for h in hits])
+    history_block = _format_debate_history(history)
+    
+    debate_instructions = (
+        "You are in a live debate. Respond to the previous speaker's point, "
+        "state your own position clearly, and keep it concise (2-3 sentences). "
+        "Do not mention chunk numbers or internal metadata."
+    )
+    
+    full_prompt = system_prompt
+    if context:
+        full_prompt += f"\n\nContext:\n{context}\n"
+    full_prompt += (
+        f"\nDebate topic: {topic}\n"
+        f"Debate history:\n{history_block}\n\n"
+        f"{debate_instructions}\n\nAnswer:"
+    )
+    return call_llm(full_prompt, topic, context="", temperature=0.5, max_tokens=220, stream=False)
+
+
+def run_debate(topic: str, persona_keys: list, avatar_windows: list = None, rounds: int = 2):
+    """Run a short debate between personas with in-memory history."""
+    history = []
+    persona_keys = [p for p in persona_keys if p in PERSONAS]
+    if not persona_keys:
+        return
+    def _set_thinking_for_others(current_key: str, enabled: bool):
+        if not avatar_windows:
+            return
+        for av in avatar_windows:
+            if av.get("persona_key") != current_key:
+                try:
+                    if enabled:
+                        av["window"].start_thinking()
+                    else:
+                        av["window"].stop_thinking()
+                except Exception:
+                    pass
+    for _ in range(rounds):
+        for persona_key in persona_keys:
+            persona_name = PERSONAS[persona_key]["name"]
+            print(f"🎙️ {persona_name} debating...")
+            response = generate_debate_response(topic, persona_key, history)
+            if response:
+                history.append({"persona_key": persona_key, "persona_name": persona_name, "text": response})
+            # Speak via target avatar if available
+            if avatar_windows:
+                target = None
+                for av in avatar_windows:
+                    if av["persona_key"] == persona_key:
+                        target = av
+                        break
+                if target:
+                    _set_thinking_for_others(persona_key, True)
+                    speak_direct(response, avatar_window=target["window"])
+                    _set_thinking_for_others(persona_key, False)
+                else:
+                    speak_direct(response)
+            else:
+                speak_direct(response)
 
 
 
@@ -1106,6 +1440,7 @@ def voice_loop():
                 # Casual acknowledgment when only wake word is detected
                 persona_name = PERSONAS[persona]['name']
                 acknowledgment_phrases = [
+                    "Greetings.",
                     "Hey, what's up?",
                     "Hey there, what can I do for you?",
                     "Hey, what's going on?",
@@ -1116,8 +1451,8 @@ def voice_loop():
                 acknowledgment = random.choice(acknowledgment_phrases)
                 print(f"💬 {persona_name}: {acknowledgment}")
                 
-                # Speak the acknowledgment
-                get_and_speak_response(acknowledgment, persona)
+                # Speak the acknowledgment directly (no retrieval/LLM)
+                speak_direct(acknowledgment)
                 
                 # Enter active conversation mode - keep listening without wake word
                 print(f"✅ {persona_name} is now active. Keep talking! (Say 'okay thanks' or 'okay bye' to exit)\n")
@@ -1127,24 +1462,33 @@ def voice_loop():
                     try:
                         # Listen directly without wake word (active mode)
                         question, _ = listen_for_question([persona], require_wake_word=False)
-                        question, _ = listen_for_question([persona], require_wake_word=False)
                         
                         if not question:
                             print("⚠️  No speech detected. Try again.\n")
+                            continue
                         
                         question_lower = question.lower().strip()
                         
                         # Check for goodbye phrases to exit active mode
-                        goodbye_phrases = [
-                            'okay thanks', 'ok thanks', 'okay thank you', 'ok thank you',
-                            'okay bye', 'ok bye', 'okay goodbye', 'ok goodbye',
-                            'thanks bye', 'thank you bye', 'thanks goodbye',
-                            'that\'s all', 'that\'s it', 'all done', 'we\'re done'
-                        ]
-                        if any(phrase in question_lower for phrase in goodbye_phrases):
-                            print(f"👋 {persona_name}: You're welcome! Goodbye!")
-                            get_and_speak_response("You're welcome! Goodbye!", persona)
-                            break  # Exit active mode, go back to wake word listening
+                        if is_goodbye_phrase(question_lower):
+                            farewell_phrases = [
+                                "Alright, talk soon.",
+                                "Sure, I'm here if you need me.",
+                                "Okay, back to listening.",
+                                "Sounds good. I'm here."
+                            ]
+                            import random
+                            farewell = random.choice(farewell_phrases)
+                            print(f"👋 {persona_name}: {farewell}")
+                            speak_direct(farewell)
+                            break
+
+                        # Debate mode trigger (single-avatar loop uses all personas)
+                        topic = extract_debate_topic(question)
+                        if topic:
+                            speak_direct("Okay, starting a debate.")
+                            run_debate(topic, list(PERSONAS.keys()), avatar_windows=None, rounds=2)
+                            continue
                         
                         if 'switch' in question_lower or 'change avatar' in question_lower:
                             # Switch persona
@@ -1163,23 +1507,37 @@ def voice_loop():
                     except KeyboardInterrupt:
                         print("\n👋 Goodbye!")
                         break
+                    except KeyboardInterrupt:
+                        print("\n👋 Goodbye!")
+                        break
                     except Exception as e:
-                        print(f"❌ Error: {e}")
+                        print(f"⚠️  Error: {e}")
                         import traceback
                         traceback.print_exc()
                         print("\nContinuing...")
-                
-                # After exiting active mode, continue outer loop (back to wake word listening)
+                # After exiting active mode, return to wake word listening
                 continue
             
             # If question was provided with wake word, process it directly
-            # Check for "thank you" to close the agent
             question_lower = question.lower().strip()
-            # Check for variations of "thank you"
-            thank_you_phrases = ['thank you', 'thanks', 'thankyou', 'thank u', 'thanks a lot', 'thank you so much']
-            if any(phrase in question_lower for phrase in thank_you_phrases):
-                print("👋 You're welcome! Goodbye!")
-                break
+            if is_goodbye_phrase(question_lower):
+                farewell_phrases = [
+                    "Alright, talk soon.",
+                    "Sure, I'm here if you need me.",
+                    "Okay, back to listening.",
+                    "Sounds good. I'm here."
+                ]
+                import random
+                farewell = random.choice(farewell_phrases)
+                print(f"👋 {farewell}")
+                speak_direct(farewell)
+                continue
+
+            topic = extract_debate_topic(question)
+            if topic:
+                speak_direct("Okay, starting a debate.")
+                run_debate(topic, list(PERSONAS.keys()), avatar_windows=None, rounds=2)
+                continue
             
             if 'switch' in question_lower or 'change avatar' in question_lower:
                 # Switch persona
@@ -1207,16 +1565,18 @@ def voice_loop():
                     question_lower = question.lower().strip()
                     
                     # Check for goodbye phrases to exit active mode
-                    goodbye_phrases = [
-                        'okay thanks', 'ok thanks', 'okay thank you', 'ok thank you',
-                        'okay bye', 'ok bye', 'okay goodbye', 'ok goodbye',
-                        'thanks bye', 'thank you bye', 'thanks goodbye',
-                        'that\'s all', 'that\'s it', 'all done', 'we\'re done'
-                    ]
-                    if any(phrase in question_lower for phrase in goodbye_phrases):
-                        print(f"👋 {persona_name}: You're welcome! Goodbye!")
-                        get_and_speak_response("You're welcome! Goodbye!", persona)
-                        break  # Exit active mode, go back to wake word listening
+                    if is_goodbye_phrase(question_lower):
+                        farewell_phrases = [
+                            "Alright, talk soon.",
+                            "Sure, I'm here if you need me.",
+                            "Okay, back to listening.",
+                            "Sounds good. I'm here."
+                        ]
+                        import random
+                        farewell = random.choice(farewell_phrases)
+                        print(f"👋 {persona_name}: {farewell}")
+                        speak_direct(farewell)
+                        break
                     
                     if 'switch' in question_lower or 'change avatar' in question_lower:
                         # Switch persona
@@ -1227,22 +1587,37 @@ def voice_loop():
                     
                     # Process the question
                     print(f"🎯 {persona_name} responding...")
-            get_and_speak_response(question, persona)
-            
-            # Small pause before next listening cycle
-            time.sleep(0.5)
+                    get_and_speak_response(question, persona)
+                    
+                    # Small pause before next listening cycle
+                    time.sleep(0.5)
+                    
+                except KeyboardInterrupt:
+                    print("\n👋 Goodbye!")
+                    break
+                except Exception as e:
+                    print(f"⚠️  Error: {e}")
+                    import traceback
+                    traceback.print_exc()
+                    print("\nContinuing...")
+                    
+                    # After exiting active mode, continue outer loop (back to wake word listening)
+                    continue
+                continue
             
         except KeyboardInterrupt:
             print("\n👋 Goodbye!")
             break
         except Exception as e:
-            print(f"❌ Error: {e}")
+            print(f"⚠️  Error in voice loop: {e}")
             import traceback
             traceback.print_exc()
             print("\nContinuing...")
-            
-            # After exiting active mode, continue outer loop (back to wake word listening)
-            continue
+        except Exception as e:
+            print(f"⚠️  Error in multi-avatar loop: {e}")
+            import traceback
+            traceback.print_exc()
+            print("\nContinuing...")
 
 
 def multi_avatar_voice_loop(avatar_windows):
@@ -1302,6 +1677,8 @@ def multi_avatar_voice_loop(avatar_windows):
             
             # Listen for wake word from any of the active personas
             question, detected_persona = listen_for_question(all_persona_keys)
+            if not detected_persona:
+                continue
             
             # Find the avatar window for the detected persona
             target_avatar = None
@@ -1341,6 +1718,7 @@ def multi_avatar_voice_loop(avatar_windows):
                 # Casual acknowledgment when only wake word is detected
                 persona_name = PERSONAS[detected_persona]['name']
                 acknowledgment_phrases = [
+                    "Greetings.",
                     "Hey, what's up?",
                     "Hey there, what can I do for you?",
                     "Hey, what's going on?",
@@ -1351,8 +1729,8 @@ def multi_avatar_voice_loop(avatar_windows):
                 acknowledgment = random.choice(acknowledgment_phrases)
                 print(f"💬 {persona_name}: {acknowledgment}")
                 
-                # Speak the acknowledgment
-                get_and_speak_response(acknowledgment, detected_persona, avatar_window=target_avatar['window'])
+                # Speak the acknowledgment directly (no retrieval/LLM)
+                speak_direct(acknowledgment, avatar_window=target_avatar['window'])
                 
                 # Enter active conversation mode - keep listening without wake word
                 print(f"✅ {persona_name} is now active. Keep talking! (Say 'okay thanks' or 'okay bye' to exit)\n")
@@ -1370,16 +1748,26 @@ def multi_avatar_voice_loop(avatar_windows):
                         question_lower = question.lower().strip()
                         
                         # Check for goodbye phrases to exit active mode
-                        goodbye_phrases = [
-                            'okay thanks', 'ok thanks', 'okay thank you', 'ok thank you',
-                            'okay bye', 'ok bye', 'okay goodbye', 'ok goodbye',
-                            'thanks bye', 'thank you bye', 'thanks goodbye',
-                            'that\'s all', 'that\'s it', 'all done', 'we\'re done'
-                        ]
-                        if any(phrase in question_lower for phrase in goodbye_phrases):
-                            print(f"👋 {persona_name}: You're welcome! Goodbye!")
-                            get_and_speak_response("You're welcome! Goodbye!", detected_persona, avatar_window=target_avatar['window'])
-                            break  # Exit active mode, go back to wake word listening
+                        if is_goodbye_phrase(question_lower):
+                            farewell_phrases = [
+                                "Alright, talk soon.",
+                                "Sure, I'm here if you need me.",
+                                "Okay, back to listening.",
+                                "Sounds good. I'm here."
+                            ]
+                            import random
+                            farewell = random.choice(farewell_phrases)
+                            print(f"👋 {persona_name}: {farewell}")
+                            speak_direct(farewell, avatar_window=target_avatar['window'])
+                            break
+
+                        # Debate mode trigger (multi-avatar)
+                        topic = extract_debate_topic(question)
+                        if topic:
+                            speak_direct("Okay, starting a debate.", avatar_window=target_avatar['window'])
+                            persona_keys = [av["persona_key"] for av in avatar_windows]
+                            run_debate(topic, persona_keys, avatar_windows=avatar_windows, rounds=2)
+                            continue
                         
                         # Process the question
                         persona_name = PERSONAS[detected_persona]['name']
@@ -1393,23 +1781,30 @@ def multi_avatar_voice_loop(avatar_windows):
                     except KeyboardInterrupt:
                         print("\n👋 Goodbye!")
                         break
-                    except Exception as e:
-                        print(f"❌ Error: {e}")
-                        import traceback
-                        traceback.print_exc()
-                        print("\nContinuing...")
-                
-                # After exiting active mode, continue outer loop (back to wake word listening)
+                # After exiting active mode, return to wake word listening
                 continue
             
             # If question was provided with wake word, process it directly
-            # Check for "thank you" to close the agent
             question_lower = question.lower().strip()
-            # Check for variations of "thank you"
-            thank_you_phrases = ['thank you', 'thanks', 'thankyou', 'thank u', 'thanks a lot', 'thank you so much']
-            if any(phrase in question_lower for phrase in thank_you_phrases):
-                print("👋 You're welcome! Goodbye!")
-                break
+            if is_goodbye_phrase(question_lower):
+                farewell_phrases = [
+                    "Alright, talk soon.",
+                    "Sure, I'm here if you need me.",
+                    "Okay, back to listening.",
+                    "Sounds good. I'm here."
+                ]
+                import random
+                farewell = random.choice(farewell_phrases)
+                print(f"👋 {farewell}")
+                speak_direct(farewell, avatar_window=target_avatar['window'])
+                continue
+
+            topic = extract_debate_topic(question)
+            if topic:
+                speak_direct("Okay, starting a debate.", avatar_window=target_avatar['window'])
+                persona_keys = [av["persona_key"] for av in avatar_windows]
+                run_debate(topic, persona_keys, avatar_windows=avatar_windows, rounds=2)
+                continue
             
             # Get answer and speak it using the target avatar's window
             persona_name = PERSONAS[detected_persona]['name']
@@ -1433,16 +1828,22 @@ def multi_avatar_voice_loop(avatar_windows):
                     question_lower = question.lower().strip()
                     
                     # Check for goodbye phrases to exit active mode
-                    goodbye_phrases = [
-                        'okay thanks', 'ok thanks', 'okay thank you', 'ok thank you',
-                        'okay bye', 'ok bye', 'okay goodbye', 'ok goodbye',
-                        'thanks bye', 'thank you bye', 'thanks goodbye',
-                        'that\'s all', 'that\'s it', 'all done', 'we\'re done'
-                    ]
-                    if any(phrase in question_lower for phrase in goodbye_phrases):
-                        print(f"👋 {persona_name}: You're welcome! Goodbye!")
-                        get_and_speak_response("You're welcome! Goodbye!", detected_persona, avatar_window=target_avatar['window'])
-                        break  # Exit active mode, go back to wake word listening
+                    if is_goodbye_phrase(question_lower):
+                        farewell_phrases = [
+                            "Alright, talk soon.",
+                            "Sure, I'm here if you need me.",
+                            "Okay, back to listening.",
+                            "Sounds good. I'm here."
+                        ]
+                        import random
+                        farewell = random.choice(farewell_phrases)
+                        print(f"👋 {persona_name}: {farewell}")
+                        get_and_speak_response(
+                            farewell,
+                            detected_persona,
+                            avatar_window=target_avatar['window']
+                        )
+                        break
                     
                     # Process the question
                     print(f"🎯 {persona_name} responding...")
@@ -1454,20 +1855,12 @@ def multi_avatar_voice_loop(avatar_windows):
                 except KeyboardInterrupt:
                     print("\n👋 Goodbye!")
                     break
-                except Exception as e:
-                    print(f"❌ Error: {e}")
-                    import traceback
-                    traceback.print_exc()
-                    print("\nContinuing...")
-            
-            # After exiting active mode, continue outer loop (back to wake word listening)
-            continue
             
         except KeyboardInterrupt:
             print("\n👋 Goodbye!")
             break
         except Exception as e:
-            print(f"❌ Error: {e}")
+            print(f"⚠️  Error in multi-avatar loop: {e}")
             import traceback
             traceback.print_exc()
             print("\nContinuing...")
