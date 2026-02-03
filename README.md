@@ -558,12 +558,142 @@ philo-avatars/
 
 ---
 
+## Quick Start
+
+### Installation
+
+```bash
+# Activate virtual environment
+source venv/bin/activate
+
+# Install dependencies
+pip install -r requirements.txt
+
+# Install optional dependencies for better performance
+pip install faster-whisper silero-vad piper-tts
+```
+
+### Setup
+
+1. **Create `.env` file:**
+```bash
+# LLM (local - no API key needed if using Ollama)
+LLM_PROVIDER=ollama
+OLLAMA_MODEL=mistral
+
+# D-ID (optional - for video generation)
+DID_API_KEY=your_did_api_key_here
+TOCQUEVILLE_SOURCE_URL=https://d-id-public-bucket.s3.amazonaws.com/...
+TOCQUEVILLE_VOICE_PRESET=en-US-Adam
+```
+
+2. **Process texts and embed:**
+```bash
+python -m src.ingest.primary_text_ingest
+python -m src.ingest.embed_and_upsert
+```
+
+3. **Start server:**
+```bash
+./run.sh server  # Or: uvicorn src.server.main:app --reload
+```
+
+4. **Start voice conversation:**
+```bash
+./run.sh voice  # Or: python -m src.voice_interaction
+```
+
+### Voice Conversation
+
+- Speak naturally into microphone
+- Avatar responds with voice and animation
+- Say "Hey Alexis" or "Hey Kant" to activate specific avatar
+- Say "quit" or "goodbye" to exit
+
+### Meeting Platform Integration
+
+**Prerequisites:**
+- OBS Studio: https://obsproject.com/
+- BlackHole (virtual audio): https://github.com/ExistentialAudio/BlackHole
+
+**Steps:**
+1. Install OBS and BlackHole
+2. Run: `./run.sh meeting`
+3. In OBS: Add "Window Capture" → Select avatar window → Start Virtual Camera
+4. Join meeting → Select "OBS Virtual Camera" as camera → Select "BlackHole 2ch" as microphone
+5. Say "Hey Alexis" or "Hey Kant" to activate avatar
+
+**Multiple Avatars:**
+- Add multiple "Window Capture" sources in OBS (one per avatar)
+- Arrange side-by-side in OBS canvas
+- All avatars appear in one camera feed
+- Each responds to its own wake word
+
+**Zoom SDK Integration (Separate Participants):**
+- Each avatar joins as independent participant
+- Requires Zoom SDK credentials (optional - can use virtual camera method)
+- Usage: `./run.sh zoom-meeting <meeting-id> [password]`
+- Add to `.env` if using SDK:
+  - `ZOOM_ACCOUNT_ID=...`
+  - `ZOOM_CLIENT_ID=...`
+  - `ZOOM_CLIENT_SECRET=...`
+
+**Google Meet Integration:**
+- Virtual camera method works immediately
+- Usage: `./run.sh google-meet <meeting-code>`
+- Media API requires Google Workspace credentials (optional)
+
+---
+
+## D-ID Setup (Optional - for Video Generation)
+
+1. Sign up at https://d-id.com
+2. Get API key from dashboard
+3. Create/upload source image or video for avatar
+4. Get source URL from D-ID dashboard
+5. Add to `.env`:
+```bash
+DID_API_KEY=your_api_key_here
+TOCQUEVILLE_SOURCE_URL=https://d-id-public-bucket.s3.amazonaws.com/...
+TOCQUEVILLE_VOICE_PRESET=en-US-Adam
+```
+
+Test video generation:
+```bash
+curl -X POST http://localhost:8000/ask/video \
+  -H "Content-Type: application/json" \
+  -d '{"query": "What is democracy?", "persona_key": "tocqueville"}'
+```
+
+## API Endpoints
+
+- `GET /` - API info
+- `GET /personas` - List available personas
+- `POST /ask` - Get text answer
+- `POST /ask/video` - Get video answer (D-ID)
+
+## Troubleshooting
+
+**"Server is NOT running!"**
+- Start server: `./run.sh server` or `uvicorn src.server.main:app --reload`
+
+**"Ollama connection error"**
+- Start Ollama: `ollama serve`
+- Or switch to OpenAI in `.env`
+
+**"No speech detected"**
+- Check microphone permissions
+- Speak louder or closer to mic
+
+**"Vector DB empty"**
+- Run: `python -m src.ingest.embed_and_upsert`
+
+**"D-ID API key not configured"**
+- Add `DID_API_KEY` to `.env` (optional, only needed for video)
+
 ## Notes
 
-- **Model Used:** This documentation was generated using an AI assistant
 - **Thesis Timeline:** 6 months (Nov 2025 - May 2026)
-- **Pilot Study:** 8-12 students, both modes, counterbalanced
-- **Expert Reviewer:** Dr. Paul Viotti (Political Science faculty)
 - **Stack:** Python 3.11, FastAPI, ChromaDB, sentence-transformers, D-ID API, Zoom SDK
 - **Philosophy:** Local-first, simple dependencies, production-grade code
 

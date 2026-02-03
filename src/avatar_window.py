@@ -11,6 +11,7 @@ import time
 import random
 from typing import Optional
 from pathlib import Path
+from src.config import settings
 
 try:
     from PyQt5.QtWidgets import QApplication, QLabel, QWidget, QVBoxLayout
@@ -132,18 +133,21 @@ if PYQT5_AVAILABLE:
             self.frames_folder = Path(frames_folder)
             self.frames = []
             self.idle_frame = None
+            self.fps = fps
             self._load_frames()
+            if getattr(self, "_using_interpolated_frames", False):
+                if settings.interpolated_fps and settings.interpolated_fps > 0:
+                    self.fps = settings.interpolated_fps
             
             # Animation state
             self.is_speaking = False
             self.is_thinking = False
             self.current_frame = 0
-            self.fps = fps
             
             # Timer for animation loop
             self.timer = QTimer()
             self.timer.timeout.connect(self.update_frame)
-            self.timer.start(1000 // fps)
+            self.timer.start(1000 // self.fps)
             
             # Signals for thread-safe control
             self.signals = AvatarSignals()
@@ -174,11 +178,16 @@ if PYQT5_AVAILABLE:
             self._next_blink_at = 9
             self._blink_until_time = 0.0
             self._talk_frame_counter = 0
-            self._next_expression_at = 18
+            # Slow down eye/expression changes based on FPS (aim 1.5-2.5s)
+            self._next_expression_at = random.randint(
+                max(12, int(self.fps * 1.5)),
+                max(20, int(self.fps * 2.5)),
+            )
             self._eye_index = 0
             self._misc_index = 0
             self._thinking_frame_counter = 0
-            self._thinking_frame_step = 3
+            # Thinking frames should advance slowly (aim ~2 fps)
+            self._thinking_frame_step = max(1, int(self.fps / 2))
             
             # Set initial size and position
             self.resize(320, 400)
@@ -190,6 +199,19 @@ if PYQT5_AVAILABLE:
             frames_folder = self.frames_folder
             talking_folder = frames_folder / "talking"
             thinking_folder = frames_folder / "thinking"
+            talking_interp_folder = frames_folder / "talking_interp"
+            thinking_interp_folder = frames_folder / "thinking_interp"
+            self._using_interpolated_frames = False
+
+            def _has_png(folder: Path) -> bool:
+                return folder.exists() and any(folder.glob("*.png"))
+
+            if settings.use_interpolated_frames and _has_png(talking_interp_folder):
+                talking_folder = talking_interp_folder
+                self._using_interpolated_frames = True
+            if settings.use_interpolated_frames and _has_png(thinking_interp_folder):
+                thinking_folder = thinking_interp_folder
+                self._using_interpolated_frames = True
             
             # Define the idle frame (mouth closed) - in main directory
             # Support multiple naming conventions for different avatars
@@ -606,11 +628,16 @@ if PYQT5_AVAILABLE:
             # Try Piper first, fallback to pyttsx3
             tts_engine = self._tts_engine if hasattr(self, '_tts_engine') and self._tts_engine else None
             tts_fallback = self._tts_engine_fallback if hasattr(self, '_tts_engine_fallback') and self._tts_engine_fallback else None
+            # If a specific voice_id is provided (from pyttsx3), prefer pyttsx3
+            if voice_id and tts_fallback:
+                tts_engine = None
             
             if not tts_engine and not tts_fallback:
                 print("⚠️  TTS engine not available")
                 self._speaking_complete.set()
                 return
+            
+            start_time = time.time()  # Track start time for duration calculation
             
             try:
                 print(f"🔊 [TTS-Main] Speaking: '{text[:50]}...' " if len(text) > 50 else f"🔊 [TTS-Main] Speaking: '{text}'")
@@ -620,7 +647,10 @@ if PYQT5_AVAILABLE:
                     self.current_frame = 0
                     self.status_label.setText("🗣️ Speaking...")
                     self._talk_frame_counter = 0
-                    self._next_expression_at = random.randint(18, 26)
+                    self._next_expression_at = random.randint(
+                        max(12, int(self.fps * 1.5)),
+                        max(20, int(self.fps * 2.5)),
+                    )
                     # Update blink schedule based on words spoken
                     words = [w for w in text.split() if w.strip()]
                     self._blink_words_since += len(words)
@@ -682,6 +712,11 @@ if PYQT5_AVAILABLE:
                     
                 elif tts_fallback:
                     # Fallback to pyttsx3
+                    if voice_id:
+                        try:
+                            tts_fallback.setProperty('voice', voice_id)
+                        except Exception:
+                            pass
                     tts_fallback.say(text)
                     # Start visuals right before playback
                     _start_speaking_visuals()
@@ -792,7 +827,10 @@ if PYQT5_AVAILABLE:
                         frame = self._talking_pixmaps[expr_path]
                         self.label.setPixmap(frame.scaled(280, 280, Qt.KeepAspectRatio, Qt.SmoothTransformation))
                         self._talk_frame_counter = 0
-                        self._next_expression_at = random.randint(18, 26)
+                        self._next_expression_at = random.randint(
+                            max(12, int(self.fps * 1.5)),
+                            max(20, int(self.fps * 2.5)),
+                        )
                         return
                 # Talking animation - prefer lip sync if available
                 if self._lip_sync_data and getattr(self, "_frame_paths", None):

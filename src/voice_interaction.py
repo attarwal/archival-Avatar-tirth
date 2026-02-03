@@ -9,6 +9,7 @@ import tempfile
 import warnings
 import numpy as np
 from typing import Tuple, Optional
+from pathlib import Path
 from src.config import settings
 from src.rag.prompts import PERSONAS
 
@@ -1079,14 +1080,13 @@ def listen_for_question(active_persona_keys: list = None, require_wake_word: boo
             }
             wake_words = wake_word_map.get(detected_persona.lower(), ["hey alexis"])
             
+            import re
             question_lower = question.lower().strip()
-            for wake_word in wake_words:
-                if question_lower.startswith(wake_word):
-                    # Remove wake word and clean up
-                    question = question[len(wake_word):].strip()
-                    # Remove any leading punctuation or whitespace
-                    question = question.lstrip(".,!?;: ")
-                    break
+            # Remove wake word even if followed by punctuation (e.g., "Hey Alexis, ...")
+            wake_pattern = r"^(" + "|".join(re.escape(w) for w in wake_words) + r")(?:\b|$)[\s,.:;!?-]*"
+            cleaned = re.sub(wake_pattern, "", question, count=1, flags=re.IGNORECASE).strip()
+            if cleaned != question:
+                question = cleaned
             # If it's still just a wake word or a short attention phrase, treat as empty
             question_clean = question.lower().strip(".,!?;: ").strip()
             attention_only = {"hey", "hi", "hello"}
@@ -1103,8 +1103,72 @@ def listen_for_question(active_persona_keys: list = None, require_wake_word: boo
     return question, detected_persona
 
 
-# Global variable to store selected voice ID
-_selected_voice_id = None
+# Global variable to store selected voice IDs per persona
+_selected_voice_ids = {}
+
+
+def _choose_voice_by_name(voices, preferred_names):
+    """Pick a voice id by name preference (case-insensitive)."""
+    if not voices:
+        return None
+    for pref in preferred_names:
+        for voice in voices:
+            if pref.lower() in voice["name"].lower():
+                return voice["id"]
+    return None
+
+
+def _filter_us_voices(voices):
+    """Return voices that are clearly US English (en-US) or US-specific names."""
+    if not voices:
+        return []
+    us_voices = []
+    for voice in voices:
+        name = voice.get("name", "")
+        vid = voice.get("id", "")
+        name_lower = name.lower()
+        id_lower = vid.lower()
+        if "en-us" in id_lower or "english (us)" in name_lower or "english (u.s.)" in name_lower:
+            us_voices.append(voice)
+    return us_voices
+
+
+def _voice_name_from_id(voices, voice_id: Optional[str]) -> str:
+    """Resolve a voice id to a human-readable name."""
+    if not voice_id or not voices:
+        return "default"
+    for voice in voices:
+        if voice.get("id") == voice_id:
+            return voice.get("name", "default")
+    return "default"
+
+
+def _get_voice_id_for_persona(persona_key: Optional[str]):
+    """Get the preferred voice id for a persona (if configured)."""
+    if not persona_key:
+        return _selected_voice_ids.get("default")
+    return _selected_voice_ids.get(persona_key) or _selected_voice_ids.get("default")
+
+# Conversation log location (notes)
+_CONVERSATION_LOG_PATH = Path("notes/conversation_log.txt")
+
+
+def _append_conversation_log(persona_name: str, question: str, answer: str):
+    """Append a Q/A pair to notes for later reference."""
+    if not question or not answer:
+        return
+    try:
+        _CONVERSATION_LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
+        timestamp = time.strftime("%Y-%m-%d %H:%M:%S")
+        entry = (
+            f"[{timestamp}] {persona_name}\n"
+            f"Q: {question.strip()}\n"
+            f"A: {answer.strip()}\n"
+            f"{'-' * 60}\n"
+        )
+        _CONVERSATION_LOG_PATH.open("a", encoding="utf-8").write(entry)
+    except Exception as e:
+        print(f"⚠️  Could not write conversation log: {e}")
 
 # Phrases that should end active conversation and return to wake word listening
 GOODBYE_PHRASES = [
@@ -1136,7 +1200,7 @@ def get_and_speak_response(question: str, persona_key: str = "tocqueville", avat
         persona_key: Persona key to respond as
         avatar_window: Optional AvatarWindow instance to use for this response
     """
-    global _selected_voice_id, _is_speaking  # Declare global at the start
+    global _selected_voice_ids, _is_speaking  # Declare global at the start
     
     # Set speaking flag to prevent wake word detection during TTS
     _is_speaking = True
@@ -1183,13 +1247,16 @@ def get_and_speak_response(question: str, persona_key: str = "tocqueville", avat
                     if avatar_window:
                         # Use specific avatar window
                         avatar_window._speaking_complete.clear()
-                        avatar_window.signals.speak_text.emit(complete_sentence.strip(), _selected_voice_id or "")
+                        voice_id = _get_voice_id_for_persona(persona_key) or ""
+                        avatar_window.signals.speak_text.emit(complete_sentence.strip(), voice_id)
                         avatar_window._speaking_complete.wait(timeout=60)
                     elif AVATAR_AVAILABLE:
-                        avatar_speak_text(complete_sentence.strip(), _selected_voice_id or "")
+                        voice_id = _get_voice_id_for_persona(persona_key) or ""
+                        avatar_speak_text(complete_sentence.strip(), voice_id)
                     else:
                         try:
-                            speak_text(complete_sentence.strip(), voice_gender="male", voice_id=_selected_voice_id, use_gtts=False)
+                            voice_id = _get_voice_id_for_persona(persona_key)
+                            speak_text(complete_sentence.strip(), voice_gender="male", voice_id=voice_id, use_gtts=False)
                         except:
                             pass
                 
@@ -1200,17 +1267,21 @@ def get_and_speak_response(question: str, persona_key: str = "tocqueville", avat
         if sentence_buffer.strip():
             if avatar_window:
                 avatar_window._speaking_complete.clear()
-                avatar_window.signals.speak_text.emit(sentence_buffer.strip(), _selected_voice_id or "")
+                voice_id = _get_voice_id_for_persona(persona_key) or ""
+                avatar_window.signals.speak_text.emit(sentence_buffer.strip(), voice_id)
                 avatar_window._speaking_complete.wait(timeout=60)
             elif AVATAR_AVAILABLE:
-                avatar_speak_text(sentence_buffer.strip(), _selected_voice_id or "")
+                voice_id = _get_voice_id_for_persona(persona_key) or ""
+                avatar_speak_text(sentence_buffer.strip(), voice_id)
             else:
                 try:
-                    speak_text(sentence_buffer.strip(), voice_gender="male", voice_id=_selected_voice_id, use_gtts=False)
+                    voice_id = _get_voice_id_for_persona(persona_key)
+                    speak_text(sentence_buffer.strip(), voice_gender="male", voice_id=voice_id, use_gtts=False)
                 except:
                     pass
         
         print(f"\n✅ {persona_name} finished speaking.")
+        _append_conversation_log(persona_name, question, full_answer)
         
     except Exception as e:
         _is_speaking = False
@@ -1240,20 +1311,23 @@ def get_and_speak_response(question: str, persona_key: str = "tocqueville", avat
         _is_speaking = False
 
 
-def speak_direct(text: str, avatar_window=None):
+def speak_direct(text: str, avatar_window=None, persona_key: Optional[str] = None):
     """Speak a short acknowledgement without invoking the LLM."""
     if not text:
         return
     try:
         if avatar_window:
             avatar_window._speaking_complete.clear()
-            avatar_window.signals.speak_text.emit(text, _selected_voice_id or "")
+            voice_id = _get_voice_id_for_persona(persona_key) or ""
+            avatar_window.signals.speak_text.emit(text, voice_id)
             avatar_window._speaking_complete.wait(timeout=30)
         elif AVATAR_AVAILABLE:
-            avatar_speak_text(text, _selected_voice_id or "")
+            voice_id = _get_voice_id_for_persona(persona_key) or ""
+            avatar_speak_text(text, voice_id)
         else:
             from src.tts.synthesizer import speak_text
-            speak_text(text, voice_gender="male", voice_id=_selected_voice_id, use_gtts=False)
+            voice_id = _get_voice_id_for_persona(persona_key)
+            speak_text(text, voice_gender="male", voice_id=voice_id, use_gtts=False)
     except Exception as e:
         print(f"⚠️  Direct speak error: {e}")
 
@@ -1357,11 +1431,11 @@ def run_debate(topic: str, persona_keys: list, avatar_windows: list = None, roun
                         target["window"].stop_thinking()
                     except Exception:
                         pass
-                    speak_direct(response, avatar_window=target["window"])
+                    speak_direct(response, avatar_window=target["window"], persona_key=persona_key)
                 else:
-                    speak_direct(response)
+                    speak_direct(response, persona_key=persona_key)
             else:
-                speak_direct(response)
+                speak_direct(response, persona_key=persona_key)
     # Debate finished: stop all thinking animations
     if avatar_windows:
         for av in avatar_windows:
@@ -1375,7 +1449,7 @@ def run_debate(topic: str, persona_keys: list, avatar_windows: list = None, roun
 
 def voice_loop():
     """Voice conversation loop - runs in background thread when avatar is active."""
-    global _selected_voice_id
+    global _selected_voice_ids
     
     # Initialize vector DB for faster retrieval
     from src.rag.retriever import initialize_vector_db
@@ -1384,25 +1458,30 @@ def voice_loop():
     # Wait a moment for avatar window to fully initialize
     time.sleep(1)
     
-    # Use Reed as default American male voice
+    # Use distinct American male voices per persona
     from src.tts.synthesizer import get_american_male_voices
     voices = get_american_male_voices()
-    
-    # Find Reed voice
-    selected_voice_id = None
-    for voice in voices:
-        if 'reed' in voice['name'].lower():
-            selected_voice_id = voice['id']
-            break
-    
-    # Fallback to first available if Reed not found
-    if not selected_voice_id and voices:
-        selected_voice_id = voices[0]['id']
-    
-    _selected_voice_id = selected_voice_id
-    
-    if selected_voice_id:
-        print(f"✅ Using voice: Reed (American male voice)")
+    # Prefer American English male-sounding voices available on this machine
+    us_voices = _filter_us_voices(voices)
+    tocqueville_voice = _choose_voice_by_name(us_voices, ["Aman", "Reed (English (US))", "Rocko (English (US))", "Eddy (English (US))"])
+    kant_voice = _choose_voice_by_name(us_voices, ["Rocko (English (US))", "Reed (English (US))", "Eddy (English (US))", "Aman"])
+    weber_voice = _choose_voice_by_name(us_voices, ["Eddy (English (US))", "Reed (English (US))", "Rocko (English (US))", "Aman"])
+    default_voice = tocqueville_voice or (us_voices[0]["id"] if us_voices else (voices[0]["id"] if voices else None))
+
+    _selected_voice_ids = {
+        "tocqueville": tocqueville_voice or default_voice,
+        "kant": kant_voice or default_voice,
+        "weber": weber_voice or default_voice,
+        "default": default_voice,
+    }
+
+    if default_voice:
+        print("✅ Voice mapping:")
+        print(f"   Tocqueville → {_voice_name_from_id(voices, tocqueville_voice)}")
+        print(f"   Kant        → {_voice_name_from_id(voices, kant_voice)}")
+        print(f"   Weber       → {_voice_name_from_id(voices, weber_voice)}")
+        if not tocqueville_voice or not kant_voice or not weber_voice:
+            print("⚠️  Limited US voices found; some personas may share the same voice.")
     
     persona = "tocqueville"
     persona_name = PERSONAS[persona]['name']
@@ -1463,7 +1542,7 @@ def voice_loop():
                 print(f"💬 {persona_name}: {acknowledgment}")
                 
                 # Speak the acknowledgment directly (no retrieval/LLM)
-                speak_direct(acknowledgment)
+                speak_direct(acknowledgment, persona_key=persona)
                 
                 # Enter active conversation mode - keep listening without wake word
                 print(f"✅ {persona_name} is now active. Keep talking! (Say 'okay thanks' or 'okay bye' to exit)\n")
@@ -1491,13 +1570,13 @@ def voice_loop():
                             import random
                             farewell = random.choice(farewell_phrases)
                             print(f"👋 {persona_name}: {farewell}")
-                            speak_direct(farewell)
+                            speak_direct(farewell, persona_key=persona)
                             break
 
                         # Debate mode trigger (single-avatar loop uses all personas)
                         topic = extract_debate_topic(question)
                         if topic:
-                            speak_direct("Okay, starting a debate.")
+                            speak_direct("Okay, starting a debate.", persona_key=persona)
                             run_debate(topic, list(PERSONAS.keys()), avatar_windows=None, rounds=2)
                             continue
                         
@@ -1541,12 +1620,12 @@ def voice_loop():
                 import random
                 farewell = random.choice(farewell_phrases)
                 print(f"👋 {farewell}")
-                speak_direct(farewell)
+                speak_direct(farewell, persona_key=persona)
                 continue
 
             topic = extract_debate_topic(question)
             if topic:
-                speak_direct("Okay, starting a debate.")
+                speak_direct("Okay, starting a debate.", persona_key=persona)
                 run_debate(topic, list(PERSONAS.keys()), avatar_windows=None, rounds=2)
                 continue
             
@@ -1639,7 +1718,7 @@ def multi_avatar_voice_loop(avatar_windows):
     Args:
         avatar_windows: List of dicts with 'window', 'persona_key', and 'signals' keys
     """
-    global _selected_voice_id
+    global _selected_voice_ids
     
     # Initialize vector DB for faster retrieval
     from src.rag.retriever import initialize_vector_db
@@ -1648,25 +1727,30 @@ def multi_avatar_voice_loop(avatar_windows):
     # Wait a moment for avatar windows to fully initialize
     time.sleep(1)
     
-    # Use Reed as default American male voice
+    # Use distinct American male voices per persona
     from src.tts.synthesizer import get_american_male_voices
     voices = get_american_male_voices()
-    
-    # Find Reed voice
-    selected_voice_id = None
-    for voice in voices:
-        if 'reed' in voice['name'].lower():
-            selected_voice_id = voice['id']
-            break
-    
-    # Fallback to first available if Reed not found
-    if not selected_voice_id and voices:
-        selected_voice_id = voices[0]['id']
-    
-    _selected_voice_id = selected_voice_id
-    
-    if selected_voice_id:
-        print(f"✅ Using voice: Reed (American male voice)")
+    # Prefer American English male-sounding voices available on this machine
+    us_voices = _filter_us_voices(voices)
+    tocqueville_voice = _choose_voice_by_name(us_voices, ["Aman", "Reed (English (US))", "Rocko (English (US))", "Eddy (English (US))"])
+    kant_voice = _choose_voice_by_name(us_voices, ["Rocko (English (US))", "Reed (English (US))", "Eddy (English (US))", "Aman"])
+    weber_voice = _choose_voice_by_name(us_voices, ["Eddy (English (US))", "Reed (English (US))", "Rocko (English (US))", "Aman"])
+    default_voice = tocqueville_voice or (us_voices[0]["id"] if us_voices else (voices[0]["id"] if voices else None))
+
+    _selected_voice_ids = {
+        "tocqueville": tocqueville_voice or default_voice,
+        "kant": kant_voice or default_voice,
+        "weber": weber_voice or default_voice,
+        "default": default_voice,
+    }
+
+    if default_voice:
+        print("✅ Voice mapping:")
+        print(f"   Tocqueville → {_voice_name_from_id(voices, tocqueville_voice)}")
+        print(f"   Kant        → {_voice_name_from_id(voices, kant_voice)}")
+        print(f"   Weber       → {_voice_name_from_id(voices, weber_voice)}")
+        if not tocqueville_voice or not kant_voice or not weber_voice:
+            print("⚠️  Limited US voices found; some personas may share the same voice.")
     
     # Print avatar info
     print(f"\n🎭 {len(avatar_windows)} avatars active:")
@@ -1741,7 +1825,7 @@ def multi_avatar_voice_loop(avatar_windows):
                 print(f"💬 {persona_name}: {acknowledgment}")
                 
                 # Speak the acknowledgment directly (no retrieval/LLM)
-                speak_direct(acknowledgment, avatar_window=target_avatar['window'])
+                speak_direct(acknowledgment, avatar_window=target_avatar['window'], persona_key=detected_persona)
                 
                 # Enter active conversation mode - keep listening without wake word
                 print(f"✅ {persona_name} is now active. Keep talking! (Say 'okay thanks' or 'okay bye' to exit)\n")
@@ -1769,13 +1853,13 @@ def multi_avatar_voice_loop(avatar_windows):
                             import random
                             farewell = random.choice(farewell_phrases)
                             print(f"👋 {persona_name}: {farewell}")
-                            speak_direct(farewell, avatar_window=target_avatar['window'])
+                            speak_direct(farewell, avatar_window=target_avatar['window'], persona_key=detected_persona)
                             break
 
                         # Debate mode trigger (multi-avatar)
                         topic = extract_debate_topic(question)
                         if topic:
-                            speak_direct("Okay, starting a debate.", avatar_window=target_avatar['window'])
+                            speak_direct("Okay, starting a debate.", avatar_window=target_avatar['window'], persona_key=detected_persona)
                             persona_keys = [av["persona_key"] for av in avatar_windows]
                             run_debate(topic, persona_keys, avatar_windows=avatar_windows, rounds=2)
                             continue
@@ -1807,12 +1891,12 @@ def multi_avatar_voice_loop(avatar_windows):
                 import random
                 farewell = random.choice(farewell_phrases)
                 print(f"👋 {farewell}")
-                speak_direct(farewell, avatar_window=target_avatar['window'])
+                speak_direct(farewell, avatar_window=target_avatar['window'], persona_key=detected_persona)
                 continue
 
             topic = extract_debate_topic(question)
             if topic:
-                speak_direct("Okay, starting a debate.", avatar_window=target_avatar['window'])
+                speak_direct("Okay, starting a debate.", avatar_window=target_avatar['window'], persona_key=detected_persona)
                 persona_keys = [av["persona_key"] for av in avatar_windows]
                 run_debate(topic, persona_keys, avatar_windows=avatar_windows, rounds=2)
                 continue

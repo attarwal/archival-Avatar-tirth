@@ -125,6 +125,54 @@ start_voice() {
     python -m src.voice_interaction
 }
 
+start_meeting() {
+    echo -e "${YELLOW}🎥 Starting Meeting Mode (Virtual Camera + Microphone)...${NC}"
+    
+    activate_venv
+    
+    # Run meeting mode (foreground - it has the GUI)
+    python -m src.meeting_mode
+}
+
+start_zoom_meeting() {
+    if [ -z "$2" ]; then
+        echo -e "${RED}❌ Missing Zoom meeting ID${NC}"
+        echo -e "   Usage: ./run.sh zoom-meeting <meeting-id> [password]"
+        exit 1
+    fi
+    
+    MEETING_ID="$2"
+    MEETING_PASSWORD="$3"
+    
+    echo -e "${YELLOW}🎥 Starting Zoom Meeting Mode for meeting ${MEETING_ID}...${NC}"
+    
+    activate_venv
+    
+    # Run Zoom meeting mode
+    if [ -n "$MEETING_PASSWORD" ]; then
+        python -m src.meeting_platforms.zoom_meeting_mode "$MEETING_ID" --password "$MEETING_PASSWORD"
+    else
+        python -m src.meeting_platforms.zoom_meeting_mode "$MEETING_ID"
+    fi
+}
+
+start_google_meet() {
+    if [ -z "$2" ]; then
+        echo -e "${RED}❌ Missing Google Meet code${NC}"
+        echo -e "   Usage: ./run.sh google-meet <meeting-code>"
+        exit 1
+    fi
+
+    MEETING_CODE="$2"
+
+    echo -e "${YELLOW}🎥 Starting Google Meet Mode for meeting ${MEETING_CODE}...${NC}"
+
+    activate_venv
+
+    # Run Google Meet mode
+    python -m src.meeting_platforms.google_meet_mode "$MEETING_CODE"
+}
+
 stop_all() {
     echo -e "${YELLOW}🛑 Stopping all Philosophy Avatar processes...${NC}"
     
@@ -143,6 +191,12 @@ stop_all() {
     
     # Kill voice interaction processes
     pkill -f "python -m src.voice_interaction" 2>/dev/null && echo -e "${GREEN}✅ Killed voice interaction processes${NC}"
+    
+    # Kill meeting mode processes
+    pkill -f "python -m src.meeting_mode" 2>/dev/null && echo -e "${GREEN}✅ Killed meeting mode processes${NC}"
+    
+    # Kill Google Meet mode processes
+    pkill -f "python -m src.meeting_platforms.google_meet_mode" 2>/dev/null && echo -e "${GREEN}✅ Killed Google Meet mode processes${NC}"
     
     # Kill any Python processes with avatar_window
     pkill -f "avatar_window" 2>/dev/null && echo -e "${GREEN}✅ Killed avatar window processes${NC}"
@@ -174,6 +228,10 @@ show_status() {
     # Voice interaction status
     if pgrep -f "python -m src.voice_interaction" > /dev/null 2>&1; then
         echo -e "   Voice/Avatar: ${GREEN}✅ Running${NC}"
+    elif pgrep -f "python -m src.meeting_mode" > /dev/null 2>&1; then
+        echo -e "   Meeting Mode: ${GREEN}✅ Running${NC}"
+    elif pgrep -f "python -m src.meeting_platforms.google_meet_mode" > /dev/null 2>&1; then
+        echo -e "   Google Meet:  ${GREEN}✅ Running${NC}"
     else
         echo -e "   Voice/Avatar: ${YELLOW}⚪ Not running${NC}"
     fi
@@ -208,6 +266,30 @@ case "$1" in
         fi
         start_voice
         ;;
+    meeting)
+        start_ollama
+        if ! check_server; then
+            echo -e "${YELLOW}⚠️  FastAPI server not running. Starting it first...${NC}"
+            start_server
+        fi
+        start_meeting
+        ;;
+    zoom-meeting)
+        start_ollama
+        if ! check_server; then
+            echo -e "${YELLOW}⚠️  FastAPI server not running. Starting it first...${NC}"
+            start_server
+        fi
+        start_zoom_meeting "$@"
+        ;;
+    google-meet)
+        start_ollama
+        if ! check_server; then
+            echo -e "${YELLOW}⚠️  FastAPI server not running. Starting it first...${NC}"
+            start_server
+        fi
+        start_google_meet "$@"
+        ;;
     stop)
         stop_all
         ;;
@@ -223,12 +305,15 @@ case "$1" in
         ;;
     *)
         echo -e "${YELLOW}Usage:${NC}"
-        echo "  ./run.sh start      - Start everything (server + voice interaction)"
-        echo "  ./run.sh server     - Start only FastAPI server (background)"
-        echo "  ./run.sh voice      - Start voice interaction with avatar"
-        echo "  ./run.sh stop       - Stop all running instances"
-        echo "  ./run.sh status     - Check status of all components"
-        echo "  ./run.sh restart    - Restart everything"
+        echo "  ./run.sh start           - Start everything (server + voice interaction)"
+        echo "  ./run.sh server          - Start only FastAPI server (background)"
+        echo "  ./run.sh voice           - Start voice interaction with avatar"
+        echo "  ./run.sh meeting         - Start meeting mode (virtual camera + microphone)"
+        echo "  ./run.sh zoom-meeting <id> [password] - Join Zoom meeting with avatars"
+        echo "  ./run.sh google-meet <code> - Join Google Meet with avatars"
+        echo "  ./run.sh stop            - Stop all running instances"
+        echo "  ./run.sh status          - Check status of all components"
+        echo "  ./run.sh restart         - Restart everything"
         echo ""
         echo -e "${BLUE}Quick Start:${NC}"
         echo "  1. ./run.sh server  # Start the backend"

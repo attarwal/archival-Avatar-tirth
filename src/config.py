@@ -54,10 +54,19 @@ class Settings(BaseSettings):
     use_vad: bool = True  # Use Silero VAD for voice activity detection
     vad_threshold: float = 0.5  # VAD threshold (0.0 to 1.0)
     
+    # Zoom SDK Configuration (optional - for meeting integration)
+    zoom_account_id: Optional[str] = None
+    zoom_client_id: Optional[str] = None
+    zoom_client_secret: Optional[str] = None
+    
     # Application Settings
     debug: bool = False
     audio_debug: bool = False
     log_level: str = "INFO"
+
+    # Avatar Animation Interpolation (offline-generated frames)
+    use_interpolated_frames: bool = True
+    interpolated_fps: int = 20
 
     class Config:
         env_file = ".env"
