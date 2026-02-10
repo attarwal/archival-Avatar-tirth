@@ -21,7 +21,7 @@ try:
     
     # Try to import multimedia support (optional)
     try:
-        from PyQt5.QtMultimedia import QMediaPlayer, QMediaContent
+        from PyQt5.QtMultimedia import QMediaPlayer, QMediaContent, QMediaPlaylist
         from PyQt5.QtMultimediaWidgets import QVideoWidget
         MULTIMEDIA_AVAILABLE = True
     except ImportError:
@@ -29,6 +29,7 @@ try:
         QVideoWidget = None
         QMediaPlayer = None
         QMediaContent = None
+        QMediaPlaylist = None
         print("⚠️  QtMultimedia not available. MP4 files won't be supported.")
         print("   Install with: pip install 'PyQt5[multimedia]' or use PNG frames instead")
 except ImportError as e:
@@ -94,6 +95,10 @@ if PYQT5_AVAILABLE:
             # Video widget for MP4 files (hidden by default)
             self.video_widget = None
             self.media_player = None
+            self.media_playlist = None
+            self._media_fallback_active = False
+            self.speaking_videos = []
+            self.thinking_videos = []
             self.thinking_video = None
             self.thinking_movie = None
             if MULTIMEDIA_AVAILABLE:
@@ -109,6 +114,8 @@ if PYQT5_AVAILABLE:
                     layout.addWidget(self.video_widget)
                     self.media_player = QMediaPlayer(None, QMediaPlayer.VideoSurface)
                     self.media_player.setVideoOutput(self.video_widget)
+                    self.media_player.error.connect(self._on_media_error)
+                    self.media_player.mediaStatusChanged.connect(self._on_media_status_changed)
                 except Exception as e:
                     print(f"⚠️  Could not initialize video player: {e}")
                     self.video_widget = None
@@ -245,6 +252,31 @@ if PYQT5_AVAILABLE:
             self._talking_misc_paths = []
             self._mouth_sequence_paths = []
             if talking_folder.exists():
+                # Prefer MP4/MOV/AVI if available for speaking (QtMultimedia)
+                if MULTIMEDIA_AVAILABLE:
+                    video_candidates = []
+                    # Also look under avatar/videos for this persona
+                    avatar_root = frames_folder.parent  # e.g. avatar/frames
+                    if avatar_root.name == "frames":
+                        avatar_root = avatar_root.parent  # e.g. avatar/
+                    persona_name = frames_folder.name  # e.g. kant, tocqueville
+                    candidate_dirs = [
+                        talking_folder,
+                        avatar_root / "videos" / persona_name / "talking",
+                        avatar_root / "videos" / persona_name / "speaking",
+                        avatar_root / "videos" / persona_name,
+                        avatar_root / "videos",
+                    ]
+                    for base in candidate_dirs:
+                        if not base.exists():
+                            continue
+                        for ext in ("*.mp4", "*.mov", "*.avi"):
+                            video_candidates.extend(sorted(base.glob(ext)))
+                    if video_candidates:
+                        self.speaking_videos = [str(p.resolve()) for p in video_candidates]
+                        print(f"✅ Loaded {len(self.speaking_videos)} speaking video(s) from:")
+                        for i, p in enumerate(self.speaking_videos, 1):
+                            print(f"   {i}. {Path(p).parent.name}/{Path(p).name}")
                 # Try to load from talking/ subdirectory - loads ALL .png files
                 # Exclude thinking.png if it's in talking/ (should be in thinking/ instead)
                 talking_frames = sorted(talking_folder.glob("*.png"))
@@ -336,13 +368,30 @@ if PYQT5_AVAILABLE:
             self.thinking_frames = []
             if thinking_folder.exists():
                 # Prefer MP4/MOV/AVI if available (QtMultimedia)
-                video_candidates = []
                 if MULTIMEDIA_AVAILABLE:
-                    for ext in ("*.mp4", "*.mov", "*.avi"):
-                        video_candidates.extend(sorted(thinking_folder.glob(ext)))
-                if video_candidates:
-                    self.thinking_video = str(video_candidates[0])
-                    print(f"✅ Loaded thinking video: {Path(self.thinking_video).name}")
+                    video_candidates = []
+                    # Also look under avatar/videos for this persona
+                    avatar_root = frames_folder.parent  # e.g. avatar/frames
+                    if avatar_root.name == "frames":
+                        avatar_root = avatar_root.parent  # e.g. avatar/
+                    persona_name = frames_folder.name  # e.g. kant, tocqueville
+                    candidate_dirs = [
+                        thinking_folder,
+                        avatar_root / "videos" / persona_name / "thinking",
+                        avatar_root / "videos" / persona_name,
+                        avatar_root / "videos",
+                    ]
+                    for base in candidate_dirs:
+                        if not base.exists():
+                            continue
+                        for ext in ("*.mp4", "*.mov", "*.avi"):
+                            video_candidates.extend(sorted(base.glob(ext)))
+                    if video_candidates:
+                        self.thinking_videos = [str(p.resolve()) for p in video_candidates]
+                        self.thinking_video = self.thinking_videos[0]
+                        print(f"✅ Loaded {len(self.thinking_videos)} thinking video(s) from:")
+                        for i, p in enumerate(self.thinking_videos, 1):
+                            print(f"   {i}. {Path(p).parent.name}/{Path(p).name}")
                 else:
                     # Fallback to GIF
                     gif_candidates = sorted(thinking_folder.glob("*.gif"))
@@ -439,6 +488,7 @@ if PYQT5_AVAILABLE:
         
         def _on_start_speaking(self):
             """Called when TTS starts speaking."""
+            self._media_fallback_active = False
             # Speaking overrides thinking state
             self.is_thinking = False
             self.is_speaking = True
@@ -452,11 +502,46 @@ if PYQT5_AVAILABLE:
                     padding: 8px;
                 }
             """)
+            # Stop any thinking video
+            if self.media_player:
+                self.media_player.stop()
+            if self.video_widget:
+                self.video_widget.hide()
+            self.label.show()
+            # If we have speaking videos and multimedia support, play them in a loop
+            if MULTIMEDIA_AVAILABLE and self.media_player and self.video_widget and self.speaking_videos:
+                try:
+                    playlist = QMediaPlaylist()
+                    for path in self.speaking_videos:
+                        playlist.addMedia(QMediaContent(QUrl.fromLocalFile(path)))
+                    playlist.setPlaybackMode(QMediaPlaylist.Loop)
+                    playlist.setCurrentIndex(0)
+                    # Keep a strong reference; otherwise PyQt may GC the playlist.
+                    self.media_playlist = playlist
+                    self.media_player.setPlaylist(playlist)
+                    self.label.hide()
+                    self.video_widget.show()
+                    self.media_player.setPosition(0)
+                    self.media_player.play()
+                    print(f"🎬 [Speaking] Playing {len(self.speaking_videos)} speaking video(s) in loop")
+                except Exception as e:
+                    print(f"⚠️  Could not play speaking video(s): {e}")
+                    if self.video_widget:
+                        self.video_widget.hide()
+                    self.label.show()
             print(f"🎭 [Animation] START - {len(self.frames)} frames available")
         
         def _on_stop_speaking(self):
             """Called when TTS stops speaking."""
+            self._media_fallback_active = False
             self.is_speaking = False
+            # Stop any speaking video playback
+            if self.media_player:
+                self.media_player.stop()
+                self.media_playlist = None
+            if self.video_widget:
+                self.video_widget.hide()
+            self.label.show()
             if self.idle_frame:
                 self.label.setPixmap(self.idle_frame.scaled(280, 280, Qt.KeepAspectRatio, Qt.SmoothTransformation))
             self.status_label.setText("💭 Idle")
@@ -472,6 +557,7 @@ if PYQT5_AVAILABLE:
         
         def _on_start_thinking(self):
             """Called when avatar starts thinking (retrieving/processing)."""
+            self._media_fallback_active = False
             # Thinking should not show lip movement
             self.is_speaking = False
             self._lip_sync_data = None
@@ -487,15 +573,22 @@ if PYQT5_AVAILABLE:
                 }
             """)
             
-            # Handle MP4 video
-            if self.thinking_video and self.media_player and self.video_widget:
+            # Handle MP4 video(s)
+            if self.thinking_videos and self.media_player and self.video_widget:
                 try:
                     self.label.hide()
                     self.video_widget.show()
-                    self.media_player.setMedia(QMediaContent(QUrl.fromLocalFile(self.thinking_video)))
+                    playlist = QMediaPlaylist()
+                    for path in self.thinking_videos:
+                        playlist.addMedia(QMediaContent(QUrl.fromLocalFile(path)))
+                    playlist.setPlaybackMode(QMediaPlaylist.Loop)
+                    playlist.setCurrentIndex(0)
+                    # Keep a strong reference; otherwise PyQt may GC the playlist.
+                    self.media_playlist = playlist
+                    self.media_player.setPlaylist(playlist)
                     self.media_player.setPosition(0)  # Start from beginning
                     self.media_player.play()
-                    print(f"🎬 [Thinking] Playing video: {Path(self.thinking_video).name}")
+                    print(f"🎬 [Thinking] Playing {len(self.thinking_videos)} thinking video(s) in loop")
                 except Exception as e:
                     print(f"⚠️  Could not play thinking video: {e}")
                     self.video_widget.hide()
@@ -527,12 +620,14 @@ if PYQT5_AVAILABLE:
         
         def _on_stop_thinking(self):
             """Called when avatar stops thinking."""
+            self._media_fallback_active = False
             self.is_thinking = False
             self.current_frame = 0
             
             # Stop video playback
             if self.media_player:
                 self.media_player.stop()
+                self.media_playlist = None
             if self.video_widget:
                 self.video_widget.hide()
             
@@ -558,6 +653,37 @@ if PYQT5_AVAILABLE:
                 }
             """)
             print("💭 [Thinking] STOP - returning to idle")
+
+        def _on_media_error(self, *_):
+            """Handle Qt media playback errors and gracefully fallback to frames."""
+            if self._media_fallback_active:
+                return
+            self._media_fallback_active = True
+            err = self.media_player.error() if self.media_player else None
+            err_str = self.media_player.errorString() if self.media_player else "Unknown media error"
+            current = None
+            if self.media_player and self.media_player.currentMedia():
+                try:
+                    current = self.media_player.currentMedia().canonicalUrl().toString()
+                except Exception:
+                    current = None
+            print(f"⚠️  Media playback error ({err}): {err_str}")
+            if current:
+                print(f"   media: {current}")
+            if self.media_player:
+                self.media_player.stop()
+                self.media_playlist = None
+            if self.video_widget:
+                self.video_widget.hide()
+            self.label.show()
+            # Keep state the same but rely on update_frame PNG fallback
+            # speaking -> frame-based mouth animation
+            # thinking -> thinking_frames animation
+
+        def _on_media_status_changed(self, status):
+            """Handle invalid media status and fallback from black video output."""
+            if status == QMediaPlayer.InvalidMedia:
+                self._on_media_error()
         
         def _init_tts(self):
             """Initialize TTS engine on main thread (using Piper TTS)."""
@@ -643,9 +769,8 @@ if PYQT5_AVAILABLE:
                 print(f"🔊 [TTS-Main] Speaking: '{text[:50]}...' " if len(text) > 50 else f"🔊 [TTS-Main] Speaking: '{text}'")
                 
                 def _start_speaking_visuals():
-                    self.is_speaking = True
-                    self.current_frame = 0
-                    self.status_label.setText("🗣️ Speaking...")
+                    # Reuse unified speaking start logic so MP4 speaking videos can play
+                    self._on_start_speaking()
                     self._talk_frame_counter = 0
                     self._next_expression_at = random.randint(
                         max(12, int(self.fps * 1.5)),
@@ -737,11 +862,8 @@ if PYQT5_AVAILABLE:
                 elapsed = time.time() - start_time
                 print(f"🔊 [TTS-Main] Done in {elapsed:.2f}s")
                 
-                # Stop animation
-                self.is_speaking = False
-                if self.idle_frame:
-                    self.label.setPixmap(self.idle_frame.scaled(280, 280, Qt.KeepAspectRatio, Qt.SmoothTransformation))
-                self.status_label.setText("💭 Idle")
+                # Stop animation / speaking video and return to idle
+                self._on_stop_speaking()
                 
             except Exception as e:
                 print(f"❌ TTS error: {e}")
