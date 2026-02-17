@@ -179,6 +179,12 @@ if PYQT5_AVAILABLE:
             # Flag to track if we're currently speaking (for blocking wait)
             self._speaking_complete = threading.Event()
             self._speaking_complete.set()  # Initially not speaking
+            
+            # Track speaking session to avoid restarting video on each chunk
+            self._speaking_session_active = False
+            self._stop_speaking_timer = QTimer()
+            self._stop_speaking_timer.setSingleShot(True)
+            self._stop_speaking_timer.timeout.connect(self._on_stop_speaking)
 
             # Blink cadence control (approx every 8-10 words while speaking)
             self._blink_words_since = 0
@@ -272,6 +278,14 @@ if PYQT5_AVAILABLE:
                             continue
                         for ext in ("*.mp4", "*.mov", "*.avi"):
                             video_candidates.extend(sorted(base.glob(ext)))
+                    # If you have a compiled \"full\" clip, prefer only that one.
+                    if video_candidates:
+                        full_only = [
+                            p for p in video_candidates
+                            if "full" in p.name.lower()
+                        ]
+                        if full_only:
+                            video_candidates = full_only
                     if video_candidates:
                         self.speaking_videos = [str(p.resolve()) for p in video_candidates]
                         print(f"✅ Loaded {len(self.speaking_videos)} speaking video(s) from:")
@@ -386,6 +400,14 @@ if PYQT5_AVAILABLE:
                             continue
                         for ext in ("*.mp4", "*.mov", "*.avi"):
                             video_candidates.extend(sorted(base.glob(ext)))
+                    # If you have a compiled \"full\" clip, prefer only that one.
+                    if video_candidates:
+                        full_only = [
+                            p for p in video_candidates
+                            if "full" in p.name.lower()
+                        ]
+                        if full_only:
+                            video_candidates = full_only
                     if video_candidates:
                         self.thinking_videos = [str(p.resolve()) for p in video_candidates]
                         self.thinking_video = self.thinking_videos[0]
@@ -488,6 +510,10 @@ if PYQT5_AVAILABLE:
         
         def _on_start_speaking(self):
             """Called when TTS starts speaking."""
+            # Cancel any pending stop timer (more speech is coming)
+            if self._stop_speaking_timer.isActive():
+                self._stop_speaking_timer.stop()
+            
             self._media_fallback_active = False
             # Speaking overrides thinking state
             self.is_thinking = False
@@ -502,39 +528,60 @@ if PYQT5_AVAILABLE:
                     padding: 8px;
                 }
             """)
-            # Stop any thinking video
-            if self.media_player:
-                self.media_player.stop()
-            if self.video_widget:
-                self.video_widget.hide()
-            self.label.show()
             # If we have speaking videos and multimedia support, play them in a loop
+            # Only start video if not already playing (to avoid restarting on each chunk)
             if MULTIMEDIA_AVAILABLE and self.media_player and self.video_widget and self.speaking_videos:
-                try:
-                    playlist = QMediaPlaylist()
-                    for path in self.speaking_videos:
-                        playlist.addMedia(QMediaContent(QUrl.fromLocalFile(path)))
-                    playlist.setPlaybackMode(QMediaPlaylist.Loop)
-                    playlist.setCurrentIndex(0)
-                    # Keep a strong reference; otherwise PyQt may GC the playlist.
-                    self.media_playlist = playlist
-                    self.media_player.setPlaylist(playlist)
-                    self.label.hide()
-                    self.video_widget.show()
-                    self.media_player.setPosition(0)
-                    self.media_player.play()
-                    print(f"🎬 [Speaking] Playing {len(self.speaking_videos)} speaking video(s) in loop")
-                except Exception as e:
-                    print(f"⚠️  Could not play speaking video(s): {e}")
+                # Check if video is already playing (speaking session active)
+                if not self._speaking_session_active:
+                    # Stop any thinking video before starting speaking video
+                    if self.media_player:
+                        self.media_player.stop()
                     if self.video_widget:
                         self.video_widget.hide()
                     self.label.show()
+                    try:
+                        playlist = QMediaPlaylist()
+                        for path in self.speaking_videos:
+                            playlist.addMedia(QMediaContent(QUrl.fromLocalFile(path)))
+                        playlist.setPlaybackMode(QMediaPlaylist.Loop)
+                        playlist.setCurrentIndex(0)
+                        # Keep a strong reference; otherwise PyQt may GC the playlist.
+                        self.media_playlist = playlist
+                        self.media_player.setPlaylist(playlist)
+                        self.label.hide()
+                        self.video_widget.show()
+                        self.media_player.setPosition(0)
+                        self.media_player.play()
+                        self._speaking_session_active = True
+                        print(f"🎬 [Speaking] Playing {len(self.speaking_videos)} speaking video(s) in loop")
+                    except Exception as e:
+                        print(f"⚠️  Could not play speaking video(s): {e}")
+                        if self.video_widget:
+                            self.video_widget.hide()
+                        self.label.show()
+                else:
+                    # Video already playing, just ensure it's visible and looping
+                    # Don't stop it - just ensure it's playing and visible
+                    if self.media_player.state() != QMediaPlayer.PlayingState:
+                        self.media_player.play()
+                    if self.video_widget:
+                        self.video_widget.show()
+                        self.label.hide()
+            else:
+                # No video support or no videos, use frame animation
+                # Stop any thinking video
+                if self.media_player:
+                    self.media_player.stop()
+                if self.video_widget:
+                    self.video_widget.hide()
+                self.label.show()
             print(f"🎭 [Animation] START - {len(self.frames)} frames available")
         
         def _on_stop_speaking(self):
             """Called when TTS stops speaking."""
             self._media_fallback_active = False
             self.is_speaking = False
+            self._speaking_session_active = False
             # Stop any speaking video playback
             if self.media_player:
                 self.media_player.stop()
@@ -862,8 +909,10 @@ if PYQT5_AVAILABLE:
                 elapsed = time.time() - start_time
                 print(f"🔊 [TTS-Main] Done in {elapsed:.2f}s")
                 
-                # Stop animation / speaking video and return to idle
-                self._on_stop_speaking()
+                # Delay stopping to allow next chunk to continue video playback
+                # If another chunk comes within 500ms, it will cancel this timer
+                # This allows continuous video playback across multiple TTS chunks
+                self._stop_speaking_timer.start(500)  # 500ms delay before stopping
                 
             except Exception as e:
                 print(f"❌ TTS error: {e}")
