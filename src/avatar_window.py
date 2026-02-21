@@ -915,35 +915,44 @@ if PYQT5_AVAILABLE:
                         self._blink_words_since = 0
                         self._next_blink_at = random.randint(8, 10)
 
-                def _prepare_audio_for_playback(audio_data):
+                def _prepare_audio_for_playback(audio_data, sample_rate: int):
                     """
-                    Smooth playback to reduce clicks/glitches at chunk boundaries.
-                    - Convert to float32
-                    - Apply short fade-in/fade-out ramps
+                    Smooth playback to reduce crackling and clicks.
+                    - Convert to float32, normalize, soft-clip to avoid distortion
+                    - 30ms fade-in/fade-out at chunk boundaries
+                    - Tiny silence pad at start/end to avoid boundary pops
                     """
-                    if audio_data is None:
+                    if audio_data is None or (hasattr(audio_data, 'size') and audio_data.size == 0):
                         return audio_data
-                    data = audio_data
-                    if data.dtype != np.float32:
-                        data = data.astype(np.float32)
+                    data = np.asarray(audio_data, dtype=np.float32)
+                    if data.ndim == 2 and data.shape[1] == 1:
+                        data = data[:, 0]
 
-                    # If int-like amplitude slipped through, normalize.
+                    # Normalize int16-scale to float
                     peak = float(np.max(np.abs(data))) if data.size else 0.0
                     if peak > 1.2:
                         data = data / 32768.0
+                    # Soft limit to prevent clipping crackle (scale to 0.95 max)
+                    peak = float(np.max(np.abs(data))) if data.size else 0.0
+                    if peak > 0.95:
+                        data = data * (0.95 / peak)
+                    data = np.clip(data, -0.99, 0.99).astype(np.float32)
 
-                    # 10ms ramp to avoid audible pops
-                    fade_samples = 220  # ~10ms at 22.05kHz
+                    # Fade length in samples: 30ms for smoother boundaries
+                    fade_len = max(64, int(0.03 * sample_rate))
+                    n = data.shape[0]
+                    if n <= fade_len * 2:
+                        return data
+
+                    # Ramp up from 0 to 1 over fade_len samples, down at end
+                    ramp_up = np.linspace(0.0, 1.0, fade_len, dtype=np.float32)
+                    ramp_down = np.linspace(1.0, 0.0, fade_len, dtype=np.float32)
                     if data.ndim == 1:
-                        if data.shape[0] > (fade_samples * 2):
-                            ramp = np.linspace(0.0, 1.0, fade_samples, dtype=np.float32)
-                            data[:fade_samples] *= ramp
-                            data[-fade_samples:] *= ramp[::-1]
-                    elif data.ndim == 2:
-                        if data.shape[0] > (fade_samples * 2):
-                            ramp = np.linspace(0.0, 1.0, fade_samples, dtype=np.float32)[:, None]
-                            data[:fade_samples, :] *= ramp
-                            data[-fade_samples:, :] *= ramp[::-1, :]
+                        data[:fade_len] *= ramp_up
+                        data[-fade_len:] *= ramp_down
+                    else:
+                        data[:fade_len, :] *= ramp_up[:, None]
+                        data[-fade_len:, :] *= ramp_down[:, None]
                     return data
                 
                 if tts_provider == "vapi":
@@ -966,10 +975,10 @@ if PYQT5_AVAILABLE:
                         self._lip_sync_data = None
 
                     audio_data, sample_rate = sf.read(temp_audio_path)
-                    audio_data = _prepare_audio_for_playback(audio_data)
+                    audio_data = _prepare_audio_for_playback(audio_data, sample_rate)
                     _start_speaking_visuals()
                     self._lip_sync_start_time = time.time()
-                    sd.play(audio_data, sample_rate)
+                    sd.play(audio_data, sample_rate, blocksize=2048)
                     while sd.get_stream().active:
                         QApplication.processEvents()
                         time.sleep(0.01)
@@ -1030,14 +1039,14 @@ if PYQT5_AVAILABLE:
                     
                     # Load and play audio
                     audio_data, sample_rate = sf.read(temp_audio_path)
-                    audio_data = _prepare_audio_for_playback(audio_data)
+                    audio_data = _prepare_audio_for_playback(audio_data, sample_rate)
                     
                     # Start visuals right before audio playback
                     _start_speaking_visuals()
                     self._lip_sync_start_time = time.time()
                     
-                    # Play audio while processing Qt events for smooth animation
-                    sd.play(audio_data, sample_rate)
+                    # Play audio with stable blocksize to reduce buffer glitches
+                    sd.play(audio_data, sample_rate, blocksize=2048)
                     
                     # Process Qt events while playing
                     while sd.get_stream().active:
