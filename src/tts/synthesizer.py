@@ -3,6 +3,7 @@
 import os
 import pathlib
 from typing import Optional, List, Dict
+from src.config import settings
 
 
 def generate_speech(text: str, output_path: Optional[str] = None, voice_gender: str = "male") -> str:
@@ -215,6 +216,19 @@ def speak_text(text: str, voice_gender: str = "male", voice_id: Optional[str] = 
         use_gtts: If True, use Google TTS (better quality but no gender control), else use pyttsx3
     """
     global _tts_engine_voice_id
+
+    if (settings.tts_provider or "").lower() == "vapi":
+        try:
+            import sounddevice as sd
+            import soundfile as sf
+            from src.tts.vapi_client import synthesize_speech_wav
+            wav_path = synthesize_speech_wav(text, voice_id=voice_id)
+            audio_data, sample_rate = sf.read(wav_path)
+            sd.play(audio_data, sample_rate)
+            sd.wait()
+            return
+        except Exception as e:
+            print(f"⚠️  Vapi TTS failed, falling back to pyttsx3: {e}")
     
     # Get singleton engine (prevents overlapping audio from multiple engines)
     engine = _get_tts_engine(voice_id)

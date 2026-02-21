@@ -9,6 +9,7 @@ import glob
 import threading
 import time
 import random
+import re
 from typing import Optional
 from pathlib import Path
 from src.config import settings
@@ -46,6 +47,10 @@ except ImportError as e:
 
 
 if PYQT5_AVAILABLE:
+    # pyttsx3 fallback can be fragile when multiple windows/personas speak in sequence.
+    # Serialize fallback usage to avoid "run loop already started/not started" errors.
+    _pyttsx3_fallback_lock = threading.Lock()
+
     class AvatarSignals(QObject):
         """Signals for controlling avatar animation from any thread."""
         start_speaking = pyqtSignal()
@@ -98,7 +103,9 @@ if PYQT5_AVAILABLE:
             self.media_playlist = None
             self._media_fallback_active = False
             self.speaking_videos = []
+            self._speaking_video_cycle_index = 0
             self.thinking_videos = []
+            self._thinking_video_cycle_index = 0
             self.thinking_video = None
             self.thinking_movie = None
             if MULTIMEDIA_AVAILABLE:
@@ -209,6 +216,10 @@ if PYQT5_AVAILABLE:
         
         def _load_frames(self):
             """Load animation frames from folder with subdirectories support."""
+            def _natural_video_key(path_obj: Path):
+                parts = re.split(r"(\d+)", path_obj.name.lower())
+                return [int(p) if p.isdigit() else p for p in parts]
+
             frames_folder = self.frames_folder
             talking_folder = frames_folder / "talking"
             thinking_folder = frames_folder / "thinking"
@@ -278,16 +289,11 @@ if PYQT5_AVAILABLE:
                             continue
                         for ext in ("*.mp4", "*.mov", "*.avi"):
                             video_candidates.extend(sorted(base.glob(ext)))
-                    # If you have a compiled \"full\" clip, prefer only that one.
                     if video_candidates:
-                        full_only = [
-                            p for p in video_candidates
-                            if "full" in p.name.lower()
-                        ]
-                        if full_only:
-                            video_candidates = full_only
-                    if video_candidates:
+                        # Play all speaking videos in sequence (natural filename order).
+                        video_candidates = sorted(video_candidates, key=_natural_video_key)
                         self.speaking_videos = [str(p.resolve()) for p in video_candidates]
+                        self._speaking_video_cycle_index = 0
                         print(f"✅ Loaded {len(self.speaking_videos)} speaking video(s) from:")
                         for i, p in enumerate(self.speaking_videos, 1):
                             print(f"   {i}. {Path(p).parent.name}/{Path(p).name}")
@@ -384,64 +390,79 @@ if PYQT5_AVAILABLE:
                 # Prefer MP4/MOV/AVI if available (QtMultimedia)
                 if MULTIMEDIA_AVAILABLE:
                     video_candidates = []
-                    # Also look under avatar/videos for this persona
-                    avatar_root = frames_folder.parent  # e.g. avatar/frames
+                    # Resolve to absolute so path works regardless of cwd
+                    frames_resolved = frames_folder.resolve()
+                    avatar_root = frames_resolved.parent  # e.g. .../avatar/frames
                     if avatar_root.name == "frames":
-                        avatar_root = avatar_root.parent  # e.g. avatar/
+                        avatar_root = avatar_root.parent  # e.g. .../avatar
                     persona_name = frames_folder.name  # e.g. kant, tocqueville
-                    candidate_dirs = [
-                        thinking_folder,
-                        avatar_root / "videos" / persona_name / "thinking",
-                        avatar_root / "videos" / persona_name,
-                        avatar_root / "videos",
-                    ]
-                    for base in candidate_dirs:
-                        if not base.exists():
-                            continue
-                        for ext in ("*.mp4", "*.mov", "*.avi"):
-                            video_candidates.extend(sorted(base.glob(ext)))
-                    # If you have a compiled \"full\" clip, prefer only that one.
-                    if video_candidates:
-                        full_only = [
-                            p for p in video_candidates
-                            if "full" in p.name.lower()
+                    is_tocqueville = persona_name.lower() == "tocqueville"
+
+                    if is_tocqueville:
+                        # Tocqueville: use all videos in the thinking folder and rotate each thinking event.
+                        thinking_video_dir = (avatar_root / "videos" / "tocqueville" / "thinking").resolve()
+                        if thinking_video_dir.exists():
+                            local_candidates = []
+                            for ext in ("*.mp4", "*.mov", "*.avi"):
+                                local_candidates.extend(thinking_video_dir.glob(ext))
+                            video_candidates = sorted(local_candidates, key=_natural_video_key)
+                            if video_candidates:
+                                print(f"✅ Tocqueville thinking playlist loaded ({len(video_candidates)} file(s))")
+                        else:
+                            print(f"⚠️  Tocqueville thinking folder not found: {thinking_video_dir}")
+                    if not video_candidates and not is_tocqueville:
+                        candidate_dirs = [
+                            thinking_folder,
+                            avatar_root / "videos" / persona_name / "thinking",
+                            avatar_root / "videos" / persona_name,
+                            avatar_root / "videos",
                         ]
-                        if full_only:
-                            video_candidates = full_only
+                        for base in candidate_dirs:
+                            if not base.exists():
+                                continue
+                            for ext in ("*.mp4", "*.mov", "*.avi"):
+                                video_candidates.extend(sorted(base.glob(ext)))
                     if video_candidates:
+                        # Play all thinking videos in sequence (natural filename order).
+                        video_candidates = sorted(video_candidates, key=_natural_video_key)
                         self.thinking_videos = [str(p.resolve()) for p in video_candidates]
                         self.thinking_video = self.thinking_videos[0]
+                        self._thinking_video_cycle_index = 0
                         print(f"✅ Loaded {len(self.thinking_videos)} thinking video(s) from:")
                         for i, p in enumerate(self.thinking_videos, 1):
                             print(f"   {i}. {Path(p).parent.name}/{Path(p).name}")
+                    elif is_tocqueville:
+                        print("⚠️  Tocqueville: no thinking videos found in thinking folder.")
                 else:
                     # Fallback to GIF
-                    gif_candidates = sorted(thinking_folder.glob("*.gif"))
-                    if gif_candidates:
-                        self.thinking_movie = QMovie(str(gif_candidates[0]))
-                        print(f"✅ Loaded thinking GIF: {Path(gif_candidates[0]).name}")
+                    if frames_folder.name.lower() != "tocqueville":
+                        gif_candidates = sorted(thinking_folder.glob("*.gif"))
+                        if gif_candidates:
+                            self.thinking_movie = QMovie(str(gif_candidates[0]))
+                            print(f"✅ Loaded thinking GIF: {Path(gif_candidates[0]).name}")
 
                 # Load .png files from thinking/ directory
-                thinking_frames = sorted(thinking_folder.glob("*.png"))
-                # Prefer eye-movement only frames for thinking (applies to all personas)
-                if thinking_frames:
-                    eye_only = []
-                    for p in thinking_frames:
-                        name = p.name.lower()
-                        if "looking" in name and "finger" not in name:
-                            eye_only.append(p)
-                    if eye_only:
-                        thinking_frames = eye_only
-                        print(f"✅ Using {len(thinking_frames)} eye-movement thinking frames")
-                if thinking_frames:
-                    self.thinking_frames = [QPixmap(str(p)) for p in thinking_frames]
-                    frame_names = [f.name for f in thinking_frames]
-                    print(f"✅ Loaded {len(self.thinking_frames)} thinking frames from 'thinking/' directory:")
-                    for i, name in enumerate(frame_names, 1):
-                        print(f"   {i}. {name}")
+                if frames_folder.name.lower() != "tocqueville":
+                    thinking_frames = sorted(thinking_folder.glob("*.png"))
+                    # Prefer eye-movement only frames for thinking (applies to all personas)
+                    if thinking_frames:
+                        eye_only = []
+                        for p in thinking_frames:
+                            name = p.name.lower()
+                            if "looking" in name and "finger" not in name:
+                                eye_only.append(p)
+                        if eye_only:
+                            thinking_frames = eye_only
+                            print(f"✅ Using {len(thinking_frames)} eye-movement thinking frames")
+                    if thinking_frames:
+                        self.thinking_frames = [QPixmap(str(p)) for p in thinking_frames]
+                        frame_names = [f.name for f in thinking_frames]
+                        print(f"✅ Loaded {len(self.thinking_frames)} thinking frames from 'thinking/' directory:")
+                        for i, name in enumerate(frame_names, 1):
+                            print(f"   {i}. {name}")
                 
                 # Also check if thinking.png exists in talking/ directory (fallback)
-                if not self.thinking_frames and talking_folder.exists():
+                if frames_folder.name.lower() != "tocqueville" and not self.thinking_frames and talking_folder.exists():
                     thinking_fallback = talking_folder / "thinking.png"
                     if thinking_fallback.exists():
                         self.thinking_frames = [QPixmap(str(thinking_fallback))]
@@ -544,7 +565,8 @@ if PYQT5_AVAILABLE:
                         for path in self.speaking_videos:
                             playlist.addMedia(QMediaContent(QUrl.fromLocalFile(path)))
                         playlist.setPlaybackMode(QMediaPlaylist.Loop)
-                        playlist.setCurrentIndex(0)
+                        start_index = self._speaking_video_cycle_index % len(self.speaking_videos)
+                        playlist.setCurrentIndex(start_index)
                         # Keep a strong reference; otherwise PyQt may GC the playlist.
                         self.media_playlist = playlist
                         self.media_player.setPlaylist(playlist)
@@ -553,7 +575,10 @@ if PYQT5_AVAILABLE:
                         self.media_player.setPosition(0)
                         self.media_player.play()
                         self._speaking_session_active = True
-                        print(f"🎬 [Speaking] Playing {len(self.speaking_videos)} speaking video(s) in loop")
+                        print(
+                            f"🎬 [Speaking] Playing {len(self.speaking_videos)} speaking video(s), "
+                            f"starting at {start_index + 1}/{len(self.speaking_videos)}"
+                        )
                     except Exception as e:
                         print(f"⚠️  Could not play speaking video(s): {e}")
                         if self.video_widget:
@@ -586,6 +611,8 @@ if PYQT5_AVAILABLE:
             if self.media_player:
                 self.media_player.stop()
                 self.media_playlist = None
+            if self.speaking_videos:
+                self._speaking_video_cycle_index = (self._speaking_video_cycle_index + 1) % len(self.speaking_videos)
             if self.video_widget:
                 self.video_widget.hide()
             self.label.show()
@@ -604,6 +631,7 @@ if PYQT5_AVAILABLE:
         
         def _on_start_thinking(self):
             """Called when avatar starts thinking (retrieving/processing)."""
+            is_tocqueville = self.frames_folder.name.lower() == "tocqueville"
             self._media_fallback_active = False
             # Thinking should not show lip movement
             self.is_speaking = False
@@ -626,26 +654,31 @@ if PYQT5_AVAILABLE:
                     self.label.hide()
                     self.video_widget.show()
                     playlist = QMediaPlaylist()
+                    # Play all thinking videos sequentially while in thinking mode.
                     for path in self.thinking_videos:
                         playlist.addMedia(QMediaContent(QUrl.fromLocalFile(path)))
                     playlist.setPlaybackMode(QMediaPlaylist.Loop)
-                    playlist.setCurrentIndex(0)
+                    start_index = self._thinking_video_cycle_index % len(self.thinking_videos)
+                    playlist.setCurrentIndex(start_index)
                     # Keep a strong reference; otherwise PyQt may GC the playlist.
                     self.media_playlist = playlist
                     self.media_player.setPlaylist(playlist)
                     self.media_player.setPosition(0)  # Start from beginning
                     self.media_player.play()
-                    print(f"🎬 [Thinking] Playing {len(self.thinking_videos)} thinking video(s) in loop")
+                    print(
+                        f"🎬 [Thinking] Playing {len(self.thinking_videos)} thinking video(s), "
+                        f"starting at {start_index + 1}/{len(self.thinking_videos)}"
+                    )
                 except Exception as e:
                     print(f"⚠️  Could not play thinking video: {e}")
                     self.video_widget.hide()
                     self.label.show()
-                    # Fallback to frame animation if video fails
+                    # Tocqueville is strict video-only; other personas may fall back.
                     self.thinking_video = None
-                    if self.thinking_frames:
+                    if not is_tocqueville and self.thinking_frames:
                         print(f"🎬 [Thinking] Using {len(self.thinking_frames)} thinking frames (fallback)")
             # Handle GIF animation
-            elif self.thinking_movie:
+            elif self.thinking_movie and not is_tocqueville:
                 try:
                     self.label.setMovie(self.thinking_movie)
                     self.thinking_movie.start()
@@ -657,7 +690,7 @@ if PYQT5_AVAILABLE:
                     if self.thinking_frames:
                         print(f"🎬 [Thinking] Using {len(self.thinking_frames)} thinking frames (fallback)")
             # Handle frame-by-frame animation
-            elif self.thinking_frames:
+            elif self.thinking_frames and not is_tocqueville:
                 self.label.show()
                 if self.video_widget:
                     self.video_widget.hide()
@@ -675,6 +708,8 @@ if PYQT5_AVAILABLE:
             if self.media_player:
                 self.media_player.stop()
                 self.media_playlist = None
+            if self.thinking_videos:
+                self._thinking_video_cycle_index = (self._thinking_video_cycle_index + 1) % len(self.thinking_videos)
             if self.video_widget:
                 self.video_widget.hide()
             
@@ -731,64 +766,110 @@ if PYQT5_AVAILABLE:
             """Handle invalid media status and fallback from black video output."""
             if status == QMediaPlayer.InvalidMedia:
                 self._on_media_error()
+                return
+            # Self-heal occasional QtMultimedia stalls/freezes on stitched MP4s.
+            # For sequential playlists, do NOT intercept EndOfMedia (Qt should advance next item).
+            if (
+                self.is_thinking
+                and self.media_player
+                and self.thinking_videos
+                and status == QMediaPlayer.StalledMedia
+            ):
+                try:
+                    if self.media_player.state() != QMediaPlayer.PlayingState:
+                        self.media_player.setPosition(0)
+                        self.media_player.play()
+                        print("🔁 [Thinking] Media stalled/end reached; restarted playback")
+                except Exception:
+                    pass
         
         def _init_tts(self):
-            """Initialize TTS engine on main thread (using Piper TTS)."""
+            """Initialize TTS engine on main thread."""
+            import tempfile
+
+            self._tts_provider = (settings.tts_provider or "piper").lower()
+            self._tts_engine = None
+            self._tts_engine_fallback = None
+            self._tts_voice_id = None
+            self._piper_voice_cache = {}
+            self._tts_temp_dir = tempfile.mkdtemp(prefix=f"{self._tts_provider}_tts_")
+
+            # Always try to keep pyttsx3 as a fallback if available.
             try:
-                from piper import PiperVoice
-                from piper.download import ensure_voice_exists, find_voice
-                import os
-                import tempfile
-                
-                # Get voice model name from config
-                voice_name = settings.piper_voice
-                
-                # Ensure voice model is downloaded
-                voice_path = ensure_voice_exists(voice_name, [])
-                if not voice_path:
-                    print(f"⚠️  Voice '{voice_name}' not found, using default")
-                    voice_name = "en_US-lessac-medium"  # Default fallback
-                    voice_path = ensure_voice_exists(voice_name, [])
-                
-                if voice_path:
-                    # Load Piper voice model
-                    self._tts_engine = PiperVoice.load(voice_path)
-                    self._tts_voice_id = voice_name
-                    print(f"✅ Piper TTS initialized with voice: {voice_name}")
+                import pyttsx3
+                self._tts_engine_fallback = pyttsx3.init()
+                self._tts_engine_fallback.setProperty('rate', 210)
+                self._tts_engine_fallback.setProperty('volume', 0.9)
+            except Exception:
+                self._tts_engine_fallback = None
+
+            if self._tts_provider == "vapi":
+                if settings.vapi_private_key:
+                    print("✅ Vapi TTS selected")
                 else:
-                    print("⚠️  Could not load Piper voice, falling back to pyttsx3")
-                    self._tts_engine = None
-                    # Fallback to pyttsx3
-                    try:
-                        import pyttsx3
-                        self._tts_engine_fallback = pyttsx3.init()
-                        self._tts_engine_fallback.setProperty('rate', 210)
-                        self._tts_engine_fallback.setProperty('volume', 0.9)
-                        print("✅ Using pyttsx3 fallback")
-                    except:
-                        self._tts_engine_fallback = None
-                
-                # Create temp directory for audio files (for Rhubarb lip sync)
-                self._tts_temp_dir = tempfile.mkdtemp(prefix="piper_tts_")
-                
+                    print("⚠️  Vapi selected but VAPI_PRIVATE_KEY is missing; using pyttsx3 fallback")
+                    self._tts_provider = "pyttsx3"
+                return
+
+            if self._tts_provider == "pyttsx3":
+                if self._tts_engine_fallback:
+                    print("✅ pyttsx3 TTS selected")
+                else:
+                    print("⚠️  pyttsx3 not available")
+                return
+
+            # Default provider: piper
+            try:
+                voice_name = settings.piper_voice
+                if self._load_piper_voice(voice_name):
+                    print(f"✅ Piper TTS initialized with voice: {self._tts_voice_id}")
+                else:
+                    fallback_voice = "en_US-ryan-high"
+                    if voice_name != fallback_voice and self._load_piper_voice(fallback_voice):
+                        print(f"⚠️  Piper voice '{voice_name}' unavailable; using fallback: {fallback_voice}")
+                    else:
+                        print("⚠️  Could not load Piper voice, using pyttsx3 fallback")
             except ImportError:
-                print("⚠️  Piper TTS not installed, falling back to pyttsx3")
+                print("⚠️  Piper TTS not installed; using pyttsx3 fallback")
                 print("   Install with: pip install piper-tts")
-                try:
-                    import pyttsx3
-                    self._tts_engine = None
-                    self._tts_engine_fallback = pyttsx3.init()
-                    self._tts_engine_fallback.setProperty('rate', 210)
-                    self._tts_engine_fallback.setProperty('volume', 0.9)
-                    print("✅ Using pyttsx3 fallback")
-                except Exception as e:
-                    print(f"⚠️  TTS init error: {e}")
-                    self._tts_engine = None
-                    self._tts_engine_fallback = None
             except Exception as e:
                 print(f"⚠️  TTS init error: {e}")
-                self._tts_engine = None
-                self._tts_engine_fallback = None
+
+        def _load_piper_voice(self, voice_name: str) -> bool:
+            """Load a Piper voice model into cache and set it active."""
+            if not voice_name:
+                return False
+            try:
+                if voice_name in self._piper_voice_cache:
+                    self._tts_engine = self._piper_voice_cache[voice_name]
+                    self._tts_voice_id = voice_name
+                    return True
+
+                from piper import PiperVoice
+                from piper.download_voices import download_voice
+
+                model_dir = Path("models/piper")
+                model_dir.mkdir(parents=True, exist_ok=True)
+                model_path = model_dir / f"{voice_name}.onnx"
+
+                if not model_path.exists():
+                    try:
+                        download_voice(voice_name, model_dir)
+                    except Exception as download_err:
+                        print(f"⚠️  Piper download failed for {voice_name}: {download_err}")
+                        return False
+
+                if not model_path.exists():
+                    return False
+
+                loaded = PiperVoice.load(str(model_path))
+                self._piper_voice_cache[voice_name] = loaded
+                self._tts_engine = loaded
+                self._tts_voice_id = voice_name
+                return True
+            except Exception as load_err:
+                print(f"⚠️  Piper load failed for {voice_name}: {load_err}")
+                return False
         
         def _on_speak_text(self, text: str, voice_id: str):
             """Speak text on main thread using Piper TTS (with Rhubarb lip sync support)."""
@@ -797,12 +878,15 @@ if PYQT5_AVAILABLE:
             import tempfile
             import sounddevice as sd
             import soundfile as sf
+            import numpy as np
             
-            # Try Piper first, fallback to pyttsx3
+            tts_provider = getattr(self, "_tts_provider", "piper")
+            # Try configured provider first, then fallback to pyttsx3
             tts_engine = self._tts_engine if hasattr(self, '_tts_engine') and self._tts_engine else None
             tts_fallback = self._tts_engine_fallback if hasattr(self, '_tts_engine_fallback') and self._tts_engine_fallback else None
-            # If a specific voice_id is provided (from pyttsx3), prefer pyttsx3
-            if voice_id and tts_fallback:
+            # If a specific voice_id is provided and we are not using Piper,
+            # prefer pyttsx3 explicit voice selection.
+            if voice_id and tts_provider != "piper" and tts_fallback:
                 tts_engine = None
             
             if not tts_engine and not tts_fallback:
@@ -830,18 +914,103 @@ if PYQT5_AVAILABLE:
                         self._blink_until_time = time.time() + 0.12  # short blink
                         self._blink_words_since = 0
                         self._next_blink_at = random.randint(8, 10)
+
+                def _prepare_audio_for_playback(audio_data):
+                    """
+                    Smooth playback to reduce clicks/glitches at chunk boundaries.
+                    - Convert to float32
+                    - Apply short fade-in/fade-out ramps
+                    """
+                    if audio_data is None:
+                        return audio_data
+                    data = audio_data
+                    if data.dtype != np.float32:
+                        data = data.astype(np.float32)
+
+                    # If int-like amplitude slipped through, normalize.
+                    peak = float(np.max(np.abs(data))) if data.size else 0.0
+                    if peak > 1.2:
+                        data = data / 32768.0
+
+                    # 10ms ramp to avoid audible pops
+                    fade_samples = 220  # ~10ms at 22.05kHz
+                    if data.ndim == 1:
+                        if data.shape[0] > (fade_samples * 2):
+                            ramp = np.linspace(0.0, 1.0, fade_samples, dtype=np.float32)
+                            data[:fade_samples] *= ramp
+                            data[-fade_samples:] *= ramp[::-1]
+                    elif data.ndim == 2:
+                        if data.shape[0] > (fade_samples * 2):
+                            ramp = np.linspace(0.0, 1.0, fade_samples, dtype=np.float32)[:, None]
+                            data[:fade_samples, :] *= ramp
+                            data[-fade_samples:, :] *= ramp[::-1, :]
+                    return data
                 
-                if tts_engine:
+                if tts_provider == "vapi":
+                    temp_audio = tempfile.NamedTemporaryFile(delete=False, suffix='.wav', dir=self._tts_temp_dir)
+                    temp_audio_path = temp_audio.name
+                    temp_audio.close()
+
+                    from src.tts.vapi_client import synthesize_speech_wav
+                    synthesize_speech_wav(text, temp_audio_path, voice_id=voice_id if voice_id else None)
+
+                    if settings.enable_lip_sync:
+                        try:
+                            from src.lip_sync import generate_lip_sync
+                            lip_sync_data = generate_lip_sync(temp_audio_path)
+                            self._lip_sync_data = lip_sync_data if lip_sync_data else None
+                        except Exception as e:
+                            print(f"⚠️  Lip sync error: {e}")
+                            self._lip_sync_data = None
+                    else:
+                        self._lip_sync_data = None
+
+                    audio_data, sample_rate = sf.read(temp_audio_path)
+                    audio_data = _prepare_audio_for_playback(audio_data)
+                    _start_speaking_visuals()
+                    self._lip_sync_start_time = time.time()
+                    sd.play(audio_data, sample_rate)
+                    while sd.get_stream().active:
+                        QApplication.processEvents()
+                        time.sleep(0.01)
+                    sd.wait()
+                    try:
+                        os.unlink(temp_audio_path)
+                    except Exception:
+                        pass
+
+                elif tts_engine:
                     # Use Piper TTS (high-quality neural TTS)
+                    if tts_provider == "piper" and voice_id and voice_id != getattr(self, "_tts_voice_id", None):
+                        if self._load_piper_voice(voice_id):
+                            tts_engine = self._tts_engine
+                            print(f"✅ Piper switched to voice: {voice_id}")
+                        else:
+                            print(f"⚠️  Piper voice not found: {voice_id}. Keeping current voice: {self._tts_voice_id}")
+
                     # Generate audio file for playback and lip sync
                     temp_audio = tempfile.NamedTemporaryFile(delete=False, suffix='.wav', dir=self._tts_temp_dir)
                     temp_audio_path = temp_audio.name
                     temp_audio.close()
                     
-                    # Synthesize speech using Piper
-                    with open(temp_audio_path, 'wb') as f:
-                        for audio_bytes in tts_engine.synthesize(text):
-                            f.write(audio_bytes)
+                    # Synthesize speech using Piper.
+                    # Newer piper returns AudioChunk objects; older versions may return raw bytes.
+                    import wave
+                    with wave.open(temp_audio_path, "wb") as wav_file:
+                        try:
+                            tts_engine.synthesize_wav(text, wav_file)
+                        except Exception:
+                            # Compatibility fallback for versions where synthesize_wav
+                            # is unavailable or fails unexpectedly.
+                            for chunk in tts_engine.synthesize(text):
+                                if isinstance(chunk, (bytes, bytearray)):
+                                    wav_file.writeframes(bytes(chunk))
+                                elif hasattr(chunk, "audio_int16_bytes"):
+                                    wav_file.writeframes(chunk.audio_int16_bytes)
+                                elif hasattr(chunk, "audio_int16_array"):
+                                    wav_file.writeframes(chunk.audio_int16_array.tobytes())
+                                else:
+                                    raise TypeError(f"Unsupported Piper chunk type: {type(chunk)}")
                     
                     # Generate lip sync data if enabled (before playback)
                     if settings.enable_lip_sync:
@@ -861,6 +1030,7 @@ if PYQT5_AVAILABLE:
                     
                     # Load and play audio
                     audio_data, sample_rate = sf.read(temp_audio_path)
+                    audio_data = _prepare_audio_for_playback(audio_data)
                     
                     # Start visuals right before audio playback
                     _start_speaking_visuals()
@@ -884,27 +1054,53 @@ if PYQT5_AVAILABLE:
                     
                 elif tts_fallback:
                     # Fallback to pyttsx3
-                    if voice_id:
-                        try:
-                            tts_fallback.setProperty('voice', voice_id)
-                        except Exception:
-                            pass
-                    tts_fallback.say(text)
-                    # Start visuals right before playback
-                    _start_speaking_visuals()
-                    self._lip_sync_data = None
-                    # Non-blocking loop to keep UI/animation responsive
-                    try:
-                        tts_fallback.startLoop(False)
-                        while tts_fallback.isBusy():
-                            tts_fallback.iterate()
-                            QApplication.processEvents()
-                            time.sleep(0.01)
-                    finally:
+                    with _pyttsx3_fallback_lock:
+                        if voice_id:
+                            try:
+                                tts_fallback.setProperty('voice', voice_id)
+                            except Exception:
+                                pass
+                        # Reset stale state from any prior interrupted loop.
                         try:
                             tts_fallback.endLoop()
                         except Exception:
                             pass
+                        try:
+                            tts_fallback.stop()
+                        except Exception:
+                            pass
+                        tts_fallback.say(text)
+                        # Start visuals right before playback
+                        _start_speaking_visuals()
+                        self._lip_sync_data = None
+
+                        loop_started = False
+                        try:
+                            tts_fallback.startLoop(False)
+                            loop_started = True
+                        except RuntimeError as e:
+                            # Recover from occasional internal state mismatch.
+                            if "already started" in str(e).lower():
+                                loop_started = True
+                            else:
+                                raise
+
+                        try:
+                            if loop_started:
+                                while True:
+                                    try:
+                                        if not tts_fallback.isBusy():
+                                            break
+                                        tts_fallback.iterate()
+                                    except RuntimeError:
+                                        break
+                                    QApplication.processEvents()
+                                    time.sleep(0.01)
+                        finally:
+                            try:
+                                tts_fallback.endLoop()
+                            except Exception:
+                                pass
                 
                 elapsed = time.time() - start_time
                 print(f"🔊 [TTS-Main] Done in {elapsed:.2f}s")
@@ -1267,4 +1463,3 @@ if __name__ == "__main__":
     print("   Press Ctrl+C to exit")
     
     launch_avatar_window()
-

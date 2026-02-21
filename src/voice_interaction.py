@@ -1027,7 +1027,12 @@ def transcribe_audio(audio_data: np.ndarray, sample_rate: int = 16000) -> str:
     return text
 
 
-def listen_for_question(active_persona_keys: list = None, require_wake_word: bool = True) -> Tuple[str, str]:
+def listen_for_question(
+    active_persona_keys: list = None,
+    require_wake_word: bool = True,
+    avatar_window=None,
+    avatar_windows: list = None,
+) -> Tuple[str, str]:
     """
     Listen for user's question using microphone and Whisper ASR.
     Can either wait for wake word first, or listen directly (active conversation mode).
@@ -1043,6 +1048,36 @@ def listen_for_question(active_persona_keys: list = None, require_wake_word: boo
     if active_persona_keys is None:
         active_persona_keys = ["tocqueville"]
     
+    listening_window = None
+
+    def _start_listening_thinking(persona_key: str):
+        nonlocal listening_window
+        try:
+            if avatar_window:
+                avatar_window.start_thinking()
+                listening_window = avatar_window
+                return
+            if avatar_windows:
+                for av in avatar_windows:
+                    if av.get("persona_key") == persona_key:
+                        av["window"].start_thinking()
+                        listening_window = av["window"]
+                        return
+            # Single-avatar fallback
+            if AVATAR_AVAILABLE and active_persona_keys and len(active_persona_keys) == 1:
+                avatar_start_thinking()
+        except Exception:
+            pass
+
+    def _stop_listening_thinking():
+        try:
+            if listening_window:
+                listening_window.stop_thinking()
+            elif AVATAR_AVAILABLE and active_persona_keys and len(active_persona_keys) == 1:
+                avatar_stop_thinking()
+        except Exception:
+            pass
+
     if require_wake_word:
         # Step 1: Wait for wake word (returns detected persona and audio chunk)
         print("👂 Listening for wake word...")
@@ -1052,6 +1087,7 @@ def listen_for_question(active_persona_keys: list = None, require_wake_word: boo
             return "", ""
         
         print(f"✅ Wake word detected for {detected_persona}")
+        _start_listening_thinking(detected_persona)
         
         # Step 2: Record continuously until silence (include wake word chunk)
         audio_data = record_audio_continuous(silence_duration=0.5, chunk_duration=0.1, initial_chunk=wake_word_chunk)
@@ -1059,10 +1095,12 @@ def listen_for_question(active_persona_keys: list = None, require_wake_word: boo
         # Active conversation mode: listen directly without wake word
         print("👂 Listening...")
         detected_persona = active_persona_keys[0] if active_persona_keys else "tocqueville"
+        _start_listening_thinking(detected_persona)
         audio_data = record_audio_continuous(silence_duration=0.5, chunk_duration=0.1, initial_chunk=None)
     
     if audio_data is None:
         print("⚠️  No audio recorded")
+        _stop_listening_thinking()
         return "", detected_persona
     
     # Step 3: Transcribe (using in-memory audio data, no temp files)
@@ -1099,6 +1137,7 @@ def listen_for_question(active_persona_keys: list = None, require_wake_word: boo
             print("💬 You said: [wake word only]")
     else:
         print("⚠️  No speech detected. Try speaking louder or closer to the microphone.")
+        _stop_listening_thinking()
     
     return question, detected_persona
 
@@ -1149,6 +1188,80 @@ def _get_voice_id_for_persona(persona_key: Optional[str]):
         return _selected_voice_ids.get("default")
     return _selected_voice_ids.get(persona_key) or _selected_voice_ids.get("default")
 
+
+def _initialize_persona_voice_mapping():
+    """Initialize persona -> voice mapping for active TTS provider."""
+    global _selected_voice_ids
+
+    tts_provider = (settings.tts_provider or "").lower()
+
+    if tts_provider == "vapi":
+        default_voice = (
+            settings.vapi_voice_id_default
+            or settings.vapi_voice_id
+            or "alloy"
+        )
+        tocqueville_voice = settings.vapi_voice_id_tocqueville or default_voice
+        kant_voice = settings.vapi_voice_id_kant or default_voice
+        weber_voice = settings.vapi_voice_id_weber or default_voice
+
+        _selected_voice_ids = {
+            "tocqueville": tocqueville_voice,
+            "kant": kant_voice,
+            "weber": weber_voice,
+            "default": default_voice,
+        }
+        print("✅ Vapi voice mapping:")
+        print(f"   Tocqueville → {tocqueville_voice}")
+        print(f"   Kant        → {kant_voice}")
+        print(f"   Weber       → {weber_voice}")
+        if len({tocqueville_voice, kant_voice, weber_voice}) < 3:
+            print("⚠️  Some personas share the same Vapi voice. Set persona-specific VAPI_VOICE_ID_* vars for distinct voices.")
+        return
+
+    if tts_provider == "piper":
+        default_voice = settings.piper_voice_default or settings.piper_voice
+        tocqueville_voice = settings.piper_voice_tocqueville or default_voice
+        kant_voice = settings.piper_voice_kant or default_voice
+        weber_voice = settings.piper_voice_weber or default_voice
+        _selected_voice_ids = {
+            "tocqueville": tocqueville_voice,
+            "kant": kant_voice,
+            "weber": weber_voice,
+            "default": default_voice,
+        }
+        print("✅ Piper voice mapping:")
+        print(f"   Tocqueville → {tocqueville_voice}")
+        print(f"   Kant        → {kant_voice}")
+        print(f"   Weber       → {weber_voice}")
+        if len({tocqueville_voice, kant_voice, weber_voice}) < 3:
+            print("⚠️  Some personas share the same Piper voice. Set PIPER_VOICE_* vars for distinct voices.")
+        return
+
+    # Local pyttsx3 voice selection path
+    from src.tts.synthesizer import get_american_male_voices
+    voices = get_american_male_voices()
+    us_voices = _filter_us_voices(voices)
+    tocqueville_voice = _choose_voice_by_name(us_voices, ["Aman", "Reed (English (US))", "Rocko (English (US))", "Eddy (English (US))"])
+    kant_voice = _choose_voice_by_name(us_voices, ["Rocko (English (US))", "Reed (English (US))", "Eddy (English (US))", "Aman"])
+    weber_voice = _choose_voice_by_name(us_voices, ["Eddy (English (US))", "Reed (English (US))", "Rocko (English (US))", "Aman"])
+    default_voice = tocqueville_voice or (us_voices[0]["id"] if us_voices else (voices[0]["id"] if voices else None))
+
+    _selected_voice_ids = {
+        "tocqueville": tocqueville_voice or default_voice,
+        "kant": kant_voice or default_voice,
+        "weber": weber_voice or default_voice,
+        "default": default_voice,
+    }
+
+    if default_voice:
+        print("✅ Voice mapping:")
+        print(f"   Tocqueville → {_voice_name_from_id(voices, tocqueville_voice)}")
+        print(f"   Kant        → {_voice_name_from_id(voices, kant_voice)}")
+        print(f"   Weber       → {_voice_name_from_id(voices, weber_voice)}")
+        if not tocqueville_voice or not kant_voice or not weber_voice:
+            print("⚠️  Limited US voices found; some personas may share the same voice.")
+
 # Conversation log location (notes)
 _CONVERSATION_LOG_PATH = Path("notes/conversation_log.txt")
 
@@ -1186,6 +1299,105 @@ def is_goodbye_phrase(text: str) -> bool:
         return False
     lowered = text.lower().strip()
     return any(phrase in lowered for phrase in GOODBYE_PHRASES)
+
+
+def _clean_one_liner(text: str) -> str:
+    """Normalize model output to a single short spoken line."""
+    if not text:
+        return ""
+    cleaned = " ".join(text.strip().split())
+    cleaned = cleaned.strip(' "\'')
+    if "\n" in cleaned:
+        cleaned = cleaned.split("\n", 1)[0].strip()
+    if len(cleaned) > 180:
+        cleaned = cleaned[:180].rstrip()
+    return cleaned
+
+
+def _generate_persona_opener(persona_key: str, mode: str, topic: str = "", question: str = "") -> str:
+    """
+    Generate dynamic opening lines from the persona style.
+    mode: "question_ack" | "debate_intro"
+    """
+    try:
+        from src.rag.prompts import get_persona_template
+        from src.rag.llm_client import call_llm
+
+        persona_prompt = get_persona_template(persona_key)
+        if mode == "question_ack":
+            user_prompt = (
+                "Generate one short spoken acknowledgement line before answering a user's question. "
+                "Requirements: natural, warm, human, single sentence, max 16 words, no markdown, no labels, no quotes. "
+                f"Question: {question or 'User asked a thoughtful question.'}"
+            )
+        else:
+            user_prompt = (
+                "Generate one short humorous spoken opener for starting a debate. "
+                "Requirements: light humor, single sentence, max 18 words, no markdown, no labels, no quotes. "
+                f"Debate topic: {topic or 'general philosophy'}"
+            )
+
+        line = call_llm(
+            system_prompt=persona_prompt,
+            user_prompt=user_prompt,
+            context="",
+            temperature=0.9,
+            max_tokens=48,
+            stream=False,
+        )
+        line = _clean_one_liner(line)
+        if line:
+            return line
+    except Exception:
+        pass
+
+    # Safety fallback only if dynamic generation fails.
+    if mode == "question_ack":
+        return "That is a great question."
+    return f"All right, debate mode on: {topic or 'philosophy'}."
+
+
+def _human_question_ack(persona_key: str, question: str = "") -> str:
+    """Dynamic acknowledgement before answering a question."""
+    return _generate_persona_opener(persona_key, mode="question_ack", question=question)
+
+
+def _debate_humor_intro(topic: str, persona_key: str) -> str:
+    """Dynamic humorous opener before starting debate mode."""
+    return _generate_persona_opener(persona_key, mode="debate_intro", topic=topic)
+
+
+def respond_humanlike(question: str, persona_key: str, avatar_window=None):
+    """Speak a human acknowledgement, then answer normally."""
+    speak_direct(
+        _human_question_ack(persona_key, question=question),
+        avatar_window=avatar_window,
+        persona_key=persona_key,
+    )
+    get_and_speak_response(question, persona_key, avatar_window=avatar_window)
+
+
+def start_debate_humanlike(topic: str, starter_persona_key: str, persona_keys: list, avatar_window=None, avatar_windows: list = None):
+    """Kick off debate with humor, then run debate loop."""
+    speak_direct(
+        _debate_humor_intro(topic, starter_persona_key),
+        avatar_window=avatar_window,
+        persona_key=starter_persona_key,
+    )
+    run_debate(topic, persona_keys, avatar_windows=avatar_windows, rounds=2)
+
+
+def _clean_tts_chunk(text: str) -> str:
+    """Remove leading punctuation/noise that sounds glitchy in TTS."""
+    if not text:
+        return ""
+    import re
+    cleaned = re.sub(r"^[\s\.,;:!?-]+", "", text).strip()
+    # Skip tiny fragments that often become audible clicks/noise.
+    if len(cleaned) < 2:
+        return ""
+    return cleaned
+
 
 # Global flag to prevent listening during TTS (prevents audio feedback loop)
 _is_speaking = False
@@ -1242,7 +1454,8 @@ def get_and_speak_response(question: str, persona_key: str = "tocqueville", avat
             
             if len(sentences) > 2:  # We have at least one complete sentence
                 complete_sentence = "".join(sentences[:-2])  # All but last incomplete
-                if complete_sentence.strip():
+                complete_sentence = _clean_tts_chunk(complete_sentence)
+                if complete_sentence:
                     # Speak with animation (uses main-thread TTS on macOS)
                     if avatar_window:
                         # Use specific avatar window
@@ -1264,7 +1477,8 @@ def get_and_speak_response(question: str, persona_key: str = "tocqueville", avat
                 sentence_buffer = "".join(sentences[-2:])
         
         # Speak any remaining text
-        if sentence_buffer.strip():
+        sentence_buffer = _clean_tts_chunk(sentence_buffer)
+        if sentence_buffer:
             if avatar_window:
                 avatar_window._speaking_complete.clear()
                 voice_id = _get_voice_id_for_persona(persona_key) or ""
@@ -1458,30 +1672,7 @@ def voice_loop():
     # Wait a moment for avatar window to fully initialize
     time.sleep(1)
     
-    # Use distinct American male voices per persona
-    from src.tts.synthesizer import get_american_male_voices
-    voices = get_american_male_voices()
-    # Prefer American English male-sounding voices available on this machine
-    us_voices = _filter_us_voices(voices)
-    tocqueville_voice = _choose_voice_by_name(us_voices, ["Aman", "Reed (English (US))", "Rocko (English (US))", "Eddy (English (US))"])
-    kant_voice = _choose_voice_by_name(us_voices, ["Rocko (English (US))", "Reed (English (US))", "Eddy (English (US))", "Aman"])
-    weber_voice = _choose_voice_by_name(us_voices, ["Eddy (English (US))", "Reed (English (US))", "Rocko (English (US))", "Aman"])
-    default_voice = tocqueville_voice or (us_voices[0]["id"] if us_voices else (voices[0]["id"] if voices else None))
-
-    _selected_voice_ids = {
-        "tocqueville": tocqueville_voice or default_voice,
-        "kant": kant_voice or default_voice,
-        "weber": weber_voice or default_voice,
-        "default": default_voice,
-    }
-
-    if default_voice:
-        print("✅ Voice mapping:")
-        print(f"   Tocqueville → {_voice_name_from_id(voices, tocqueville_voice)}")
-        print(f"   Kant        → {_voice_name_from_id(voices, kant_voice)}")
-        print(f"   Weber       → {_voice_name_from_id(voices, weber_voice)}")
-        if not tocqueville_voice or not kant_voice or not weber_voice:
-            print("⚠️  Limited US voices found; some personas may share the same voice.")
+    _initialize_persona_voice_mapping()
     
     persona = "tocqueville"
     persona_name = PERSONAS[persona]['name']
@@ -1576,8 +1767,7 @@ def voice_loop():
                         # Debate mode trigger (single-avatar loop uses all personas)
                         topic = extract_debate_topic(question)
                         if topic:
-                            speak_direct("Okay, starting a debate.", persona_key=persona)
-                            run_debate(topic, list(PERSONAS.keys()), avatar_windows=None, rounds=2)
+                            start_debate_humanlike(topic, persona, list(PERSONAS.keys()))
                             continue
                         
                         if 'switch' in question_lower or 'change avatar' in question_lower:
@@ -1589,7 +1779,7 @@ def voice_loop():
                         
                         # Process the question
                         print(f"🎯 {persona_name} responding...")
-                        get_and_speak_response(question, persona)
+                        respond_humanlike(question, persona)
                         
                         # Small pause before next listening cycle
                         time.sleep(0.5)
@@ -1625,8 +1815,7 @@ def voice_loop():
 
             topic = extract_debate_topic(question)
             if topic:
-                speak_direct("Okay, starting a debate.", persona_key=persona)
-                run_debate(topic, list(PERSONAS.keys()), avatar_windows=None, rounds=2)
+                start_debate_humanlike(topic, persona, list(PERSONAS.keys()))
                 continue
             
             if 'switch' in question_lower or 'change avatar' in question_lower:
@@ -1637,7 +1826,7 @@ def voice_loop():
                 continue
             
             # Get answer and speak it directly (live conversation)
-            get_and_speak_response(question, persona)
+            respond_humanlike(question, persona)
             
             # After responding, enter active conversation mode
             print(f"✅ {persona_name} is now active. Keep talking! (Say 'okay thanks' or 'okay bye' to exit)\n")
@@ -1665,7 +1854,7 @@ def voice_loop():
                         import random
                         farewell = random.choice(farewell_phrases)
                         print(f"👋 {persona_name}: {farewell}")
-                        speak_direct(farewell)
+                        speak_direct(farewell, persona_key=persona)
                         break
                     
                     if 'switch' in question_lower or 'change avatar' in question_lower:
@@ -1677,7 +1866,7 @@ def voice_loop():
                     
                     # Process the question
                     print(f"🎯 {persona_name} responding...")
-                    get_and_speak_response(question, persona)
+                    respond_humanlike(question, persona)
                     
                     # Small pause before next listening cycle
                     time.sleep(0.5)
@@ -1727,30 +1916,7 @@ def multi_avatar_voice_loop(avatar_windows):
     # Wait a moment for avatar windows to fully initialize
     time.sleep(1)
     
-    # Use distinct American male voices per persona
-    from src.tts.synthesizer import get_american_male_voices
-    voices = get_american_male_voices()
-    # Prefer American English male-sounding voices available on this machine
-    us_voices = _filter_us_voices(voices)
-    tocqueville_voice = _choose_voice_by_name(us_voices, ["Aman", "Reed (English (US))", "Rocko (English (US))", "Eddy (English (US))"])
-    kant_voice = _choose_voice_by_name(us_voices, ["Rocko (English (US))", "Reed (English (US))", "Eddy (English (US))", "Aman"])
-    weber_voice = _choose_voice_by_name(us_voices, ["Eddy (English (US))", "Reed (English (US))", "Rocko (English (US))", "Aman"])
-    default_voice = tocqueville_voice or (us_voices[0]["id"] if us_voices else (voices[0]["id"] if voices else None))
-
-    _selected_voice_ids = {
-        "tocqueville": tocqueville_voice or default_voice,
-        "kant": kant_voice or default_voice,
-        "weber": weber_voice or default_voice,
-        "default": default_voice,
-    }
-
-    if default_voice:
-        print("✅ Voice mapping:")
-        print(f"   Tocqueville → {_voice_name_from_id(voices, tocqueville_voice)}")
-        print(f"   Kant        → {_voice_name_from_id(voices, kant_voice)}")
-        print(f"   Weber       → {_voice_name_from_id(voices, weber_voice)}")
-        if not tocqueville_voice or not kant_voice or not weber_voice:
-            print("⚠️  Limited US voices found; some personas may share the same voice.")
+    _initialize_persona_voice_mapping()
     
     # Print avatar info
     print(f"\n🎭 {len(avatar_windows)} avatars active:")
@@ -1771,7 +1937,7 @@ def multi_avatar_voice_loop(avatar_windows):
             all_persona_keys = [av['persona_key'] for av in avatar_windows]
             
             # Listen for wake word from any of the active personas
-            question, detected_persona = listen_for_question(all_persona_keys)
+            question, detected_persona = listen_for_question(all_persona_keys, avatar_windows=avatar_windows)
             if not detected_persona:
                 continue
             
@@ -1834,7 +2000,11 @@ def multi_avatar_voice_loop(avatar_windows):
                 while True:
                     try:
                         # Listen directly without wake word (active mode)
-                        question, _ = listen_for_question([detected_persona], require_wake_word=False)
+                        question, _ = listen_for_question(
+                            [detected_persona],
+                            require_wake_word=False,
+                            avatar_window=target_avatar["window"],
+                        )
                         
                         if not question:
                             print("⚠️  No speech detected. Try again.\n")
@@ -1859,16 +2029,21 @@ def multi_avatar_voice_loop(avatar_windows):
                         # Debate mode trigger (multi-avatar)
                         topic = extract_debate_topic(question)
                         if topic:
-                            speak_direct("Okay, starting a debate.", avatar_window=target_avatar['window'], persona_key=detected_persona)
                             persona_keys = [av["persona_key"] for av in avatar_windows]
-                            run_debate(topic, persona_keys, avatar_windows=avatar_windows, rounds=2)
+                            start_debate_humanlike(
+                                topic,
+                                detected_persona,
+                                persona_keys,
+                                avatar_window=target_avatar['window'],
+                                avatar_windows=avatar_windows,
+                            )
                             continue
                         
                         # Process the question
                         persona_name = PERSONAS[detected_persona]['name']
                         print(f"🎯 {persona_name} responding...")
                         
-                        get_and_speak_response(question, detected_persona, avatar_window=target_avatar['window'])
+                        respond_humanlike(question, detected_persona, avatar_window=target_avatar['window'])
                         
                         # Small pause before next listening cycle
                         time.sleep(0.5)
@@ -1896,16 +2071,21 @@ def multi_avatar_voice_loop(avatar_windows):
 
             topic = extract_debate_topic(question)
             if topic:
-                speak_direct("Okay, starting a debate.", avatar_window=target_avatar['window'], persona_key=detected_persona)
                 persona_keys = [av["persona_key"] for av in avatar_windows]
-                run_debate(topic, persona_keys, avatar_windows=avatar_windows, rounds=2)
+                start_debate_humanlike(
+                    topic,
+                    detected_persona,
+                    persona_keys,
+                    avatar_window=target_avatar['window'],
+                    avatar_windows=avatar_windows,
+                )
                 continue
             
             # Get answer and speak it using the target avatar's window
             persona_name = PERSONAS[detected_persona]['name']
             print(f"🎯 Routing to {persona_name}")
             
-            get_and_speak_response(question, detected_persona, avatar_window=target_avatar['window'])
+            respond_humanlike(question, detected_persona, avatar_window=target_avatar['window'])
             
             # After responding, enter active conversation mode
             print(f"✅ {persona_name} is now active. Keep talking! (Say 'okay thanks' or 'okay bye' to exit)\n")
@@ -1914,7 +2094,11 @@ def multi_avatar_voice_loop(avatar_windows):
             while True:
                 try:
                     # Listen directly without wake word (active mode)
-                    question, _ = listen_for_question([detected_persona], require_wake_word=False)
+                    question, _ = listen_for_question(
+                        [detected_persona],
+                        require_wake_word=False,
+                        avatar_window=target_avatar["window"],
+                    )
                     
                     if not question:
                         print("⚠️  No speech detected. Try again.\n")
@@ -1942,7 +2126,7 @@ def multi_avatar_voice_loop(avatar_windows):
                     
                     # Process the question
                     print(f"🎯 {persona_name} responding...")
-                    get_and_speak_response(question, detected_persona, avatar_window=target_avatar['window'])
+                    respond_humanlike(question, detected_persona, avatar_window=target_avatar['window'])
                     
                     # Small pause before next listening cycle
                     time.sleep(0.5)
