@@ -141,6 +141,23 @@ if PYQT5_AVAILABLE:
             """)
             layout.addWidget(self.status_label)
             
+            # Caption: what the avatar is currently saying (spoken text)
+            self.caption_label = QLabel()
+            self.caption_label.setAlignment(Qt.AlignCenter)
+            self.caption_label.setWordWrap(True)
+            self.caption_label.setMaximumHeight(72)
+            self.caption_label.setStyleSheet("""
+                QLabel {
+                    color: #b8d4e3;
+                    font-size: 13px;
+                    padding: 6px 10px;
+                    background-color: rgba(22, 33, 62, 0.9);
+                    border-radius: 6px;
+                }
+            """)
+            self.caption_label.setText("")
+            layout.addWidget(self.caption_label)
+            
             self.setLayout(layout)
             
             # Load animation frames
@@ -187,11 +204,20 @@ if PYQT5_AVAILABLE:
             self._speaking_complete = threading.Event()
             self._speaking_complete.set()  # Initially not speaking
             
+            # Interrupt-on-user-speech (only for single-avatar Q&A, not debate)
+            self._allow_speaking_interrupt = False
+            self._interrupt_speaking = False
+            self._speaking_was_interrupted = False  # Set when user interrupts; consumer should stop sending more
+            self._interrupt_listener_stop = threading.Event()
+            self._interrupt_listener_thread = None
+            
             # Track speaking session to avoid restarting video on each chunk
             self._speaking_session_active = False
             self._stop_speaking_timer = QTimer()
             self._stop_speaking_timer.setSingleShot(True)
             self._stop_speaking_timer.timeout.connect(self._on_stop_speaking)
+            # When True (e.g. debate), transition to thinking after speaking instead of idle for smooth flow
+            self._transition_to_thinking_after_speak = False
 
             # Blink cadence control (approx every 8-10 words while speaking)
             self._blink_words_since = 0
@@ -209,8 +235,10 @@ if PYQT5_AVAILABLE:
             # Thinking frames should advance slowly (aim ~2 fps)
             self._thinking_frame_step = max(1, int(self.fps / 2))
             
-            # Set initial size and position
-            self.resize(320, 400)
+            # Start all avatar windows at the same size, but allow user resizing.
+            # Use a minimum so layout/captions don't get cramped.
+            self.resize(320, 480)
+            self.setMinimumSize(320, 480)
             if window_position:
                 self.move(window_position[0], window_position[1])
         
@@ -395,33 +423,22 @@ if PYQT5_AVAILABLE:
                     avatar_root = frames_resolved.parent  # e.g. .../avatar/frames
                     if avatar_root.name == "frames":
                         avatar_root = avatar_root.parent  # e.g. .../avatar
-                    persona_name = frames_folder.name  # e.g. kant, tocqueville
+                    persona_name = frames_folder.name  # e.g. kant, tocqueville, weber
                     is_tocqueville = persona_name.lower() == "tocqueville"
-
-                    if is_tocqueville:
-                        # Tocqueville: use all videos in the thinking folder and rotate each thinking event.
-                        thinking_video_dir = (avatar_root / "videos" / "tocqueville" / "thinking").resolve()
-                        if thinking_video_dir.exists():
-                            local_candidates = []
-                            for ext in ("*.mp4", "*.mov", "*.avi"):
-                                local_candidates.extend(thinking_video_dir.glob(ext))
-                            video_candidates = sorted(local_candidates, key=_natural_video_key)
-                            if video_candidates:
-                                print(f"✅ Tocqueville thinking playlist loaded ({len(video_candidates)} file(s))")
-                        else:
-                            print(f"⚠️  Tocqueville thinking folder not found: {thinking_video_dir}")
-                    if not video_candidates and not is_tocqueville:
-                        candidate_dirs = [
-                            thinking_folder,
-                            avatar_root / "videos" / persona_name / "thinking",
-                            avatar_root / "videos" / persona_name,
-                            avatar_root / "videos",
-                        ]
-                        for base in candidate_dirs:
-                            if not base.exists():
-                                continue
-                            for ext in ("*.mp4", "*.mov", "*.avi"):
-                                video_candidates.extend(sorted(base.glob(ext)))
+                    # All personas: load thinking videos from avatar/videos/<persona_name>/thinking (rotate per session)
+                    thinking_video_dirs = [
+                        avatar_root / "videos" / persona_name / "thinking",
+                        thinking_folder,
+                        avatar_root / "videos" / persona_name,
+                        avatar_root / "videos",
+                    ]
+                    for thinking_dir in thinking_video_dirs:
+                        if not thinking_dir.exists():
+                            continue
+                        for ext in ("*.mp4", "*.mov", "*.avi"):
+                            video_candidates.extend(sorted(thinking_dir.glob(ext)))
+                        if video_candidates:
+                            break
                     if video_candidates:
                         # Play all thinking videos in sequence (natural filename order).
                         video_candidates = sorted(video_candidates, key=_natural_video_key)
@@ -431,8 +448,8 @@ if PYQT5_AVAILABLE:
                         print(f"✅ Loaded {len(self.thinking_videos)} thinking video(s) from:")
                         for i, p in enumerate(self.thinking_videos, 1):
                             print(f"   {i}. {Path(p).parent.name}/{Path(p).name}")
-                    elif is_tocqueville:
-                        print("⚠️  Tocqueville: no thinking videos found in thinking folder.")
+                    else:
+                        print(f"⚠️  No thinking videos found for {persona_name} (checked avatar/videos/{persona_name}/thinking etc.).")
                 else:
                     # Fallback to GIF
                     if frames_folder.name.lower() != "tocqueville":
@@ -529,11 +546,14 @@ if PYQT5_AVAILABLE:
             print("✅ Created 8 placeholder animation frames")
             print(f"   Add your own frames to: {self.frames_folder}/")
         
-        def _on_start_speaking(self):
-            """Called when TTS starts speaking."""
+        def _on_start_speaking(self, caption_text: str = ""):
+            """Called when TTS starts speaking. caption_text is shown as the spoken line."""
             # Cancel any pending stop timer (more speech is coming)
             if self._stop_speaking_timer.isActive():
                 self._stop_speaking_timer.stop()
+            
+            if caption_text and hasattr(self, "caption_label"):
+                self.caption_label.setText(caption_text.strip())
             
             self._media_fallback_active = False
             # Speaking overrides thinking state
@@ -549,7 +569,7 @@ if PYQT5_AVAILABLE:
                     padding: 8px;
                 }
             """)
-            # If we have speaking videos and multimedia support, play them in a loop
+            # If we have speaking videos and multimedia support, play one video per response (rotate s1, s2, s3, ...)
             # Only start video if not already playing (to avoid restarting on each chunk)
             if MULTIMEDIA_AVAILABLE and self.media_player and self.video_widget and self.speaking_videos:
                 # Check if video is already playing (speaking session active)
@@ -561,23 +581,27 @@ if PYQT5_AVAILABLE:
                         self.video_widget.hide()
                     self.label.show()
                     try:
+                        # Reset player so second+ speaking session doesn't show black (Qt/macOS video sink bug)
+                        self.media_playlist = None
+                        self.media_player.setPlaylist(None)
+                        QApplication.processEvents()
+                        # Use one video for this response: cycle index (s1, then s2, then s3, ... then s1 again)
+                        current_index = self._speaking_video_cycle_index % len(self.speaking_videos)
+                        current_video_path = self.speaking_videos[current_index]
                         playlist = QMediaPlaylist()
-                        for path in self.speaking_videos:
-                            playlist.addMedia(QMediaContent(QUrl.fromLocalFile(path)))
-                        playlist.setPlaybackMode(QMediaPlaylist.Loop)
-                        start_index = self._speaking_video_cycle_index % len(self.speaking_videos)
-                        playlist.setCurrentIndex(start_index)
+                        playlist.addMedia(QMediaContent(QUrl.fromLocalFile(current_video_path)))
+                        playlist.setPlaybackMode(QMediaPlaylist.Loop)  # Loop this single video for the response
                         # Keep a strong reference; otherwise PyQt may GC the playlist.
                         self.media_playlist = playlist
                         self.media_player.setPlaylist(playlist)
+                        self.media_player.setPosition(0)
                         self.label.hide()
                         self.video_widget.show()
-                        self.media_player.setPosition(0)
+                        self.video_widget.repaint()
                         self.media_player.play()
                         self._speaking_session_active = True
                         print(
-                            f"🎬 [Speaking] Playing {len(self.speaking_videos)} speaking video(s), "
-                            f"starting at {start_index + 1}/{len(self.speaking_videos)}"
+                            f"🎬 [Speaking] Playing video {current_index + 1}/{len(self.speaking_videos)} (next response will use {((current_index + 1) % len(self.speaking_videos)) + 1})"
                         )
                     except Exception as e:
                         print(f"⚠️  Could not play speaking video(s): {e}")
@@ -607,6 +631,8 @@ if PYQT5_AVAILABLE:
             self._media_fallback_active = False
             self.is_speaking = False
             self._speaking_session_active = False
+            if hasattr(self, "caption_label"):
+                self.caption_label.setText("")
             # Stop any speaking video playback
             if self.media_player:
                 self.media_player.stop()
@@ -616,18 +642,88 @@ if PYQT5_AVAILABLE:
             if self.video_widget:
                 self.video_widget.hide()
             self.label.show()
-            if self.idle_frame:
-                self.label.setPixmap(self.idle_frame.scaled(280, 280, Qt.KeepAspectRatio, Qt.SmoothTransformation))
-            self.status_label.setText("💭 Idle")
-            self.status_label.setStyleSheet("""
-                QLabel {
-                    color: #e0e0e0;
-                    font-size: 14px;
-                    font-weight: bold;
-                    padding: 8px;
-                }
-            """)
-            print("🎭 [Animation] STOP - returning to idle")
+            # In debate (or when flag set), go to thinking for smooth transition; otherwise idle
+            if getattr(self, "_transition_to_thinking_after_speak", False):
+                self.signals.start_thinking.emit()
+                print("🎭 [Animation] STOP - transitioning to thinking")
+            else:
+                if self.idle_frame:
+                    self.label.setPixmap(self.idle_frame.scaled(280, 280, Qt.KeepAspectRatio, Qt.SmoothTransformation))
+                self.status_label.setText("💭 Idle")
+                self.status_label.setStyleSheet("""
+                    QLabel {
+                        color: #e0e0e0;
+                        font-size: 14px;
+                        font-weight: bold;
+                        padding: 8px;
+                    }
+                """)
+                print("🎭 [Animation] STOP - returning to idle")
+        
+        def _stop_interrupt_listener(self):
+            """Stop the background thread that listens for user speech to interrupt TTS."""
+            self._interrupt_listener_stop.set()
+            if self._interrupt_listener_thread is not None and self._interrupt_listener_thread.is_alive():
+                self._interrupt_listener_thread.join(timeout=0.5)
+            self._interrupt_listener_thread = None
+            self._interrupt_listener_stop.clear()
+        
+        def _start_interrupt_listener(self):
+            """Start a background thread that sets _interrupt_speaking when user speaks (VAD)."""
+            import sounddevice as sd
+            import numpy as np
+            self._interrupt_speaking = False
+            self._interrupt_listener_stop.clear()
+            # Use the default input device sample rate for maximum compatibility.
+            # Some devices refuse 16kHz while output is playing; that breaks interrupts entirely.
+            try:
+                sample_rate = int(sd.query_devices(None, "input")["default_samplerate"])
+            except Exception:
+                sample_rate = 16000
+            chunk_duration_s = 0.1
+            chunk_samples = max(256, int(chunk_duration_s * sample_rate))
+            # Balance: enough sustained voice to avoid TTS bleed, low enough bar so "stop" works
+            consecutive_voice_chunks = 4   # ~0.4s of voice
+            grace_chunks = 3                # ignore first ~0.3s after playback start
+            
+            def _listen():
+                try:
+                    voice_count = 0
+                    chunks_after_grace = 0
+                    noise_floor = 0.0
+                    alpha = 0.10
+                    with sd.InputStream(samplerate=sample_rate, channels=1, dtype="float32", blocksize=chunk_samples) as stream:
+                        while not self._interrupt_listener_stop.is_set():
+                            chunk, _ = stream.read(chunk_samples)
+                            if self._interrupt_listener_stop.is_set():
+                                break
+                            chunks_after_grace += 1
+                            if chunks_after_grace <= grace_chunks:
+                                voice_count = 0
+                                continue
+                            rms = float(np.sqrt(np.mean(chunk.astype(np.float64) ** 2)))
+                            if noise_floor == 0.0:
+                                noise_floor = rms
+                            else:
+                                noise_floor = (1.0 - alpha) * noise_floor + alpha * rms
+                            # Low enough so "stop" / talking over avatar triggers; above typical bleed
+                            energy_threshold = max(0.018, noise_floor * 2.6)
+                            if rms > energy_threshold:
+                                voice_count += 1
+                                if voice_count >= consecutive_voice_chunks:
+                                    self._interrupt_speaking = True
+                                    break
+                            else:
+                                voice_count = 0
+                except Exception as e:
+                    # If we can't open the mic while output is playing, interrupts won't work.
+                    try:
+                        print(f"⚠️  Interrupt listener unavailable (mic may be in use elsewhere): {e}")
+                    except Exception:
+                        pass
+            
+            self._interrupt_listener_thread = threading.Thread(target=_listen, daemon=True)
+            self._interrupt_listener_thread.start()
         
         def _on_start_thinking(self):
             """Called when avatar starts thinking (retrieving/processing)."""
@@ -648,26 +744,28 @@ if PYQT5_AVAILABLE:
                 }
             """)
             
-            # Handle MP4 video(s)
+            # Handle MP4 video(s) - one video per thinking session (rotate thinking1, thinking2, ... then s1 again)
             if self.thinking_videos and self.media_player and self.video_widget:
                 try:
-                    self.label.hide()
-                    self.video_widget.show()
+                    self.media_player.stop()
+                    self.media_playlist = None
+                    self.media_player.setPlaylist(None)
+                    QApplication.processEvents()
+                    current_index = self._thinking_video_cycle_index % len(self.thinking_videos)
+                    current_video_path = self.thinking_videos[current_index]
                     playlist = QMediaPlaylist()
-                    # Play all thinking videos sequentially while in thinking mode.
-                    for path in self.thinking_videos:
-                        playlist.addMedia(QMediaContent(QUrl.fromLocalFile(path)))
+                    playlist.addMedia(QMediaContent(QUrl.fromLocalFile(current_video_path)))
                     playlist.setPlaybackMode(QMediaPlaylist.Loop)
-                    start_index = self._thinking_video_cycle_index % len(self.thinking_videos)
-                    playlist.setCurrentIndex(start_index)
                     # Keep a strong reference; otherwise PyQt may GC the playlist.
                     self.media_playlist = playlist
                     self.media_player.setPlaylist(playlist)
                     self.media_player.setPosition(0)  # Start from beginning
+                    self.label.hide()
+                    self.video_widget.show()
+                    self.video_widget.repaint()
                     self.media_player.play()
                     print(
-                        f"🎬 [Thinking] Playing {len(self.thinking_videos)} thinking video(s), "
-                        f"starting at {start_index + 1}/{len(self.thinking_videos)}"
+                        f"🎬 [Thinking] Playing video {current_index + 1}/{len(self.thinking_videos)} (next thinking will use {((current_index + 1) % len(self.thinking_videos)) + 1})"
                     )
                 except Exception as e:
                     print(f"⚠️  Could not play thinking video: {e}")
@@ -894,6 +992,8 @@ if PYQT5_AVAILABLE:
                 self._speaking_complete.set()
                 return
             
+            self._interrupt_speaking = False
+            self._speaking_was_interrupted = False
             start_time = time.time()  # Track start time for duration calculation
             
             try:
@@ -901,7 +1001,7 @@ if PYQT5_AVAILABLE:
                 
                 def _start_speaking_visuals():
                     # Reuse unified speaking start logic so MP4 speaking videos can play
-                    self._on_start_speaking()
+                    self._on_start_speaking(caption_text=text or "")
                     self._talk_frame_counter = 0
                     self._next_expression_at = random.randint(
                         max(12, int(self.fps * 1.5)),
@@ -978,10 +1078,19 @@ if PYQT5_AVAILABLE:
                     audio_data = _prepare_audio_for_playback(audio_data, sample_rate)
                     _start_speaking_visuals()
                     self._lip_sync_start_time = time.time()
+                    if getattr(self, "_allow_speaking_interrupt", False):
+                        self._stop_interrupt_listener()
+                        self._start_interrupt_listener()
                     sd.play(audio_data, sample_rate, blocksize=2048)
                     while sd.get_stream().active:
+                        if getattr(self, "_allow_speaking_interrupt", False) and getattr(self, "_interrupt_speaking", False):
+                            self._speaking_was_interrupted = True
+                            sd.stop()
+                            break
                         QApplication.processEvents()
                         time.sleep(0.01)
+                    if getattr(self, "_allow_speaking_interrupt", False):
+                        self._stop_interrupt_listener()
                     sd.wait()
                     try:
                         os.unlink(temp_audio_path)
@@ -1045,13 +1154,22 @@ if PYQT5_AVAILABLE:
                     _start_speaking_visuals()
                     self._lip_sync_start_time = time.time()
                     
+                    if getattr(self, "_allow_speaking_interrupt", False):
+                        self._stop_interrupt_listener()
+                        self._start_interrupt_listener()
                     # Play audio with stable blocksize to reduce buffer glitches
                     sd.play(audio_data, sample_rate, blocksize=2048)
                     
-                    # Process Qt events while playing
+                    # Process Qt events while playing; stop if user starts speaking
                     while sd.get_stream().active:
+                        if getattr(self, "_allow_speaking_interrupt", False) and getattr(self, "_interrupt_speaking", False):
+                            self._speaking_was_interrupted = True
+                            sd.stop()
+                            break
                         QApplication.processEvents()
                         time.sleep(0.01)  # Small sleep to prevent CPU spinning
+                    if getattr(self, "_allow_speaking_interrupt", False):
+                        self._stop_interrupt_listener()
                     
                     sd.wait()  # Wait for playback to finish
                     
@@ -1114,10 +1232,9 @@ if PYQT5_AVAILABLE:
                 elapsed = time.time() - start_time
                 print(f"🔊 [TTS-Main] Done in {elapsed:.2f}s")
                 
-                # Delay stopping to allow next chunk to continue video playback
-                # If another chunk comes within 500ms, it will cancel this timer
-                # This allows continuous video playback across multiple TTS chunks
-                self._stop_speaking_timer.start(500)  # 500ms delay before stopping
+                # Short delay before stopping so next chunk can cancel and continue seamlessly
+                # If another chunk comes within this window, it cancels the timer (no visible gap)
+                # Caller signals stop when response is complete (no delay/timer)
                 
             except Exception as e:
                 print(f"❌ TTS error: {e}")

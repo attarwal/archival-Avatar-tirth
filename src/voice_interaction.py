@@ -111,14 +111,14 @@ def detect_voice_activity(audio_chunk: np.ndarray, energy_threshold: float = 0.0
     return is_speech
 
 
-def record_audio_continuous(silence_duration: float = 0.5, chunk_duration: float = 0.1, initial_chunk: Optional[np.ndarray] = None) -> Optional[np.ndarray]:
+def record_audio_continuous(silence_duration: float = 0.85, chunk_duration: float = 0.1, initial_chunk: Optional[np.ndarray] = None) -> Optional[np.ndarray]:
     """
     Record audio continuously until silence is detected (like Siri/Gemini Live).
-    No hard time limit - stops naturally when you finish speaking.
+    No hard time limit - keeps listening while you speak; stops when you go quiet.
     Uses Silero VAD for accurate voice activity detection.
     
     Args:
-        silence_duration: Duration of silence (seconds) before stopping recording (0.5s for natural feel)
+        silence_duration: Seconds of silence before stopping (0.85s = don't cut off on brief pauses)
         chunk_duration: Duration of each audio chunk to analyze (seconds) - shorter = faster detection (0.1s = very responsive)
         initial_chunk: Optional initial audio chunk to include (e.g., from wake word detection)
         
@@ -777,6 +777,10 @@ def detect_wake_word(active_persona_keys: list = None, max_wait_time: float = 30
                         transcribed_clean = re.sub(r'[^\w]', '', transcribed_name)
                         target_clean = re.sub(r'[^\w]', '', target_name)
                         
+                        # Reject very short tokens so "i" / "I" don't match "immanuel"
+                        if len(transcribed_clean) < 4:
+                            return False
+                        
                         if transcribed_clean == target_clean:
                             return True
                         
@@ -793,6 +797,7 @@ def detect_wake_word(active_persona_keys: list = None, max_wait_time: float = 30
                             if transcribed_clean in name_variations[target_name]:
                                 return True
                             # Check if transcribed name starts with target (handles "alexes" -> "alexis")
+                            # Only when transcribed is long enough (already enforced len >= 4 above)
                             if transcribed_clean.startswith(target_clean[:4]) or target_clean.startswith(transcribed_clean[:4]):
                                 return True
                         
@@ -1003,24 +1008,29 @@ def transcribe_audio(audio_data: np.ndarray, sample_rate: int = 16000) -> str:
     
     # Transcribe using faster-whisper or openai-whisper
     try:
-        # Check if it's faster-whisper (WhisperModel) or openai-whisper
-        # faster-whisper's WhisperModel.transcribe() returns (segments, info) tuple
-        # openai-whisper's transcribe() returns a dict
-        try:
-            # Try faster-whisper API first (returns tuple)
-            segments, info = model.transcribe(audio_data, beam_size=5, language="en", vad_filter=False)
-            # Concatenate segments
-            text_parts = []
-            for segment in segments:
-                text_parts.append(segment.text)
-            text = " ".join(text_parts).strip()
-        except (TypeError, ValueError):
-            # If that fails, try openai-whisper API (returns dict)
-            result = model.transcribe(audio_data, language="en")
-            if isinstance(result, dict):
-                text = result["text"].strip()
-            else:
-                raise RuntimeError(f"Unexpected transcription result type: {type(result)}")
+        import warnings
+        # Suppress mel spectrogram warnings from faster-whisper on silence/low-volume chunks
+        with warnings.catch_warnings():
+            warnings.filterwarnings("ignore", message=".*divide by zero.*", category=RuntimeWarning)
+            warnings.filterwarnings("ignore", message=".*overflow.*", category=RuntimeWarning)
+            warnings.filterwarnings("ignore", message=".*invalid value.*", category=RuntimeWarning)
+            # Check if it's faster-whisper (WhisperModel) or openai-whisper
+            # faster-whisper's WhisperModel.transcribe() returns (segments, info) tuple
+            # openai-whisper's transcribe() returns a dict
+            try:
+                # Try faster-whisper API first (returns tuple)
+                segments, info = model.transcribe(audio_data, beam_size=5, language="en", vad_filter=False)
+                text_parts = []
+                for segment in segments:
+                    text_parts.append(segment.text)
+                text = " ".join(text_parts).strip()
+            except (TypeError, ValueError):
+                # If that fails, try openai-whisper API (returns dict)
+                result = model.transcribe(audio_data, language="en")
+                if isinstance(result, dict):
+                    text = result["text"].strip()
+                else:
+                    raise RuntimeError(f"Unexpected transcription result type: {type(result)}")
     except Exception as e:
         raise RuntimeError(f"Transcription failed: {e}")
     
@@ -1089,14 +1099,14 @@ def listen_for_question(
         print(f"✅ Wake word detected for {detected_persona}")
         _start_listening_thinking(detected_persona)
         
-        # Step 2: Record continuously until silence (include wake word chunk)
-        audio_data = record_audio_continuous(silence_duration=0.5, chunk_duration=0.1, initial_chunk=wake_word_chunk)
+        # Step 2: Record until you go quiet (longer silence = don't cut off mid-sentence)
+        audio_data = record_audio_continuous(silence_duration=0.85, chunk_duration=0.1, initial_chunk=wake_word_chunk)
     else:
         # Active conversation mode: listen directly without wake word
         print("👂 Listening...")
         detected_persona = active_persona_keys[0] if active_persona_keys else "tocqueville"
         _start_listening_thinking(detected_persona)
-        audio_data = record_audio_continuous(silence_duration=0.5, chunk_duration=0.1, initial_chunk=None)
+        audio_data = record_audio_continuous(silence_duration=0.85, chunk_duration=0.1, initial_chunk=None)
     
     if audio_data is None:
         print("⚠️  No audio recorded")
@@ -1110,25 +1120,18 @@ def listen_for_question(
     if question:
         print(f"📝 Raw transcription: '{question}'")
         # Remove wake word from the beginning if present (only if we required wake word)
+        # Generic: strip leading "hey <any word>" so it works for any name (Alexis, Weber, etc.)
         if require_wake_word:
-            wake_word_map = {
-                "tocqueville": ["hey alexis", "hey tocqueville", "alexis"],
-                "weber": ["hey weber", "hey max", "weber"],
-                "kant": ["hey immanuel", "hey kant", "immanuel"],
-            }
-            wake_words = wake_word_map.get(detected_persona.lower(), ["hey alexis"])
-            
             import re
             question_lower = question.lower().strip()
-            # Remove wake word even if followed by punctuation (e.g., "Hey Alexis, ...")
-            wake_pattern = r"^(" + "|".join(re.escape(w) for w in wake_words) + r")(?:\b|$)[\s,.:;!?-]*"
-            cleaned = re.sub(wake_pattern, "", question, count=1, flags=re.IGNORECASE).strip()
-            if cleaned != question:
-                question = cleaned
-            # If it's still just a wake word or a short attention phrase, treat as empty
+            # Strip "hey <word>" or "hey <word>, " etc. at start (any name, not persona-specific)
+            generic_wake = re.sub(r"^hey\s+\w+[\s,.:;!?-]*", "", question, count=1, flags=re.IGNORECASE).strip()
+            if generic_wake != question:
+                question = generic_wake
+            # If nothing left or only a short attention word, treat as empty
             question_clean = question.lower().strip(".,!?;: ").strip()
             attention_only = {"hey", "hi", "hello"}
-            if question_clean in attention_only or question_clean in wake_words or len(question_clean.split()) == 0:
+            if len(question_clean.split()) == 0 or question_clean in attention_only:
                 question = ""
         
         if question:
@@ -1283,10 +1286,11 @@ def _append_conversation_log(persona_name: str, question: str, answer: str):
     except Exception as e:
         print(f"⚠️  Could not write conversation log: {e}")
 
-# Phrases that should end active conversation and return to wake word listening
+# Phrases that should end active conversation and return to wake word listening.
 GOODBYE_PHRASES = [
     "thank you", "thanks", "thankyou", "thanks a lot", "thanks so much",
     "okay thanks", "ok thanks", "okay thank you", "ok thank you",
+    "thanks bye", "thank you bye", "thanks goodbye", "thank you goodbye",
     "alright thanks", "alright thank you", "cool thanks", "great thanks",
     "appreciate it", "much appreciated", "appreciate that",
     "okay bye", "ok bye", "bye", "goodbye", "see you", "see ya", "catch you later",
@@ -1297,8 +1301,33 @@ GOODBYE_PHRASES = [
 def is_goodbye_phrase(text: str) -> bool:
     if not text:
         return False
+    import re
     lowered = text.lower().strip()
-    return any(phrase in lowered for phrase in GOODBYE_PHRASES)
+    # Normalize: remove punctuation, collapse spaces (handles "okay, thank you" vs "okay thank you")
+    normalized = re.sub(r"[^\w\s]", " ", lowered)
+    normalized = " ".join(normalized.split())
+    # Substring match on both raw and normalized (covers transcription quirks)
+    if any(phrase in lowered for phrase in GOODBYE_PHRASES):
+        return True
+    if any(phrase in normalized for phrase in GOODBYE_PHRASES):
+        return True
+    # Short phrase that is only thanks/bye (e.g. "okay thank you" with odd transcription)
+    words = normalized.split()
+    if len(words) <= 5 and ("thank" in normalized or "thanks" in normalized or "bye" in normalized):
+        return True
+    return False
+
+
+# Short closing lines when user says thanks/bye (max ~10 words)
+FAREWELL_PHRASES = [
+    "It was good talking to you.",
+    "Good talking to you.",
+    "Talk to you later.",
+    "Alright, talk soon.",
+    "Sure, I'm here if you need me.",
+    "Sounds good. Bye.",
+    "Take care.",
+]
 
 
 def _clean_one_liner(text: str) -> str:
@@ -1378,7 +1407,10 @@ def respond_humanlike(question: str, persona_key: str, avatar_window=None):
 
 
 def start_debate_humanlike(topic: str, starter_persona_key: str, persona_keys: list, avatar_window=None, avatar_windows: list = None):
-    """Kick off debate with humor, then run debate loop."""
+    """Kick off debate with a clear announcement, then optional humor, then debate loop."""
+    topic_clean = (topic or "general philosophy").strip().rstrip(".?")
+    announcement = f"Starting debate now. Topic: {topic_clean}."
+    speak_direct(announcement, avatar_window=avatar_window, persona_key=starter_persona_key)
     speak_direct(
         _debate_humor_intro(topic, starter_persona_key),
         avatar_window=avatar_window,
@@ -1417,6 +1449,11 @@ def get_and_speak_response(question: str, persona_key: str = "tocqueville", avat
     # Set speaking flag to prevent wake word detection during TTS
     _is_speaking = True
     
+    # Enable interrupt-on-user-speech for single-avatar Q&A only (not debate)
+    if avatar_window:
+        avatar_window._allow_speaking_interrupt = True
+        avatar_window._speaking_was_interrupted = False
+    
     from src.tts.synthesizer import speak_text
     from src.rag.streaming_answerer import synthesize_answer_streaming
     
@@ -1449,11 +1486,11 @@ def get_and_speak_response(question: str, persona_key: str = "tocqueville", avat
                     avatar_stop_thinking()
                 thinking_stopped = True
             
-            # When we have a complete sentence (ends with . ! ?), speak it immediately
-            sentences = re.split(r'([.!?]\s+)', sentence_buffer)
-            
-            if len(sentences) > 2:  # We have at least one complete sentence
-                complete_sentence = "".join(sentences[:-2])  # All but last incomplete
+            # Speak on phrase boundaries (. ! ? ,) so we don't wait for full sentences
+            # This reduces the pause between statements
+            parts = re.split(r'(?<=[.!?,])\s+', sentence_buffer)
+            if len(parts) >= 2:  # At least one complete phrase (ended by . ! ? or ,)
+                complete_sentence = parts[0]
                 complete_sentence = _clean_tts_chunk(complete_sentence)
                 if complete_sentence:
                     # Speak with animation (uses main-thread TTS on macOS)
@@ -1463,6 +1500,8 @@ def get_and_speak_response(question: str, persona_key: str = "tocqueville", avat
                         voice_id = _get_voice_id_for_persona(persona_key) or ""
                         avatar_window.signals.speak_text.emit(complete_sentence.strip(), voice_id)
                         avatar_window._speaking_complete.wait(timeout=60)
+                        if getattr(avatar_window, "_speaking_was_interrupted", False):
+                            break
                     elif AVATAR_AVAILABLE:
                         voice_id = _get_voice_id_for_persona(persona_key) or ""
                         avatar_speak_text(complete_sentence.strip(), voice_id)
@@ -1473,29 +1512,33 @@ def get_and_speak_response(question: str, persona_key: str = "tocqueville", avat
                         except:
                             pass
                 
-                # Keep the incomplete part
-                sentence_buffer = "".join(sentences[-2:])
+                # Keep the incomplete part (rest of buffer after first phrase)
+                sentence_buffer = "".join(parts[1:])
         
-        # Speak any remaining text
-        sentence_buffer = _clean_tts_chunk(sentence_buffer)
-        if sentence_buffer:
-            if avatar_window:
-                avatar_window._speaking_complete.clear()
-                voice_id = _get_voice_id_for_persona(persona_key) or ""
-                avatar_window.signals.speak_text.emit(sentence_buffer.strip(), voice_id)
-                avatar_window._speaking_complete.wait(timeout=60)
-            elif AVATAR_AVAILABLE:
-                voice_id = _get_voice_id_for_persona(persona_key) or ""
-                avatar_speak_text(sentence_buffer.strip(), voice_id)
-            else:
-                try:
-                    voice_id = _get_voice_id_for_persona(persona_key)
-                    speak_text(sentence_buffer.strip(), voice_gender="male", voice_id=voice_id, use_gtts=False)
-                except:
-                    pass
+        # Speak any remaining text (skip if user interrupted)
+        if getattr(avatar_window, "_speaking_was_interrupted", False) if avatar_window else False:
+            print("\n⏹️  Interrupted by user.")
+        else:
+            sentence_buffer = _clean_tts_chunk(sentence_buffer)
+            if sentence_buffer:
+                if avatar_window:
+                    avatar_window._speaking_complete.clear()
+                    voice_id = _get_voice_id_for_persona(persona_key) or ""
+                    avatar_window.signals.speak_text.emit(sentence_buffer.strip(), voice_id)
+                    avatar_window._speaking_complete.wait(timeout=60)
+                elif AVATAR_AVAILABLE:
+                    voice_id = _get_voice_id_for_persona(persona_key) or ""
+                    avatar_speak_text(sentence_buffer.strip(), voice_id)
+                else:
+                    try:
+                        voice_id = _get_voice_id_for_persona(persona_key)
+                        speak_text(sentence_buffer.strip(), voice_gender="male", voice_id=voice_id, use_gtts=False)
+                    except:
+                        pass
         
-        print(f"\n✅ {persona_name} finished speaking.")
-        _append_conversation_log(persona_name, question, full_answer)
+        if not (avatar_window and getattr(avatar_window, "_speaking_was_interrupted", False)):
+            print(f"\n✅ {persona_name} finished speaking.")
+            _append_conversation_log(persona_name, question, full_answer)
         
     except Exception as e:
         _is_speaking = False
@@ -1521,7 +1564,10 @@ def get_and_speak_response(question: str, persona_key: str = "tocqueville", avat
             import traceback
             traceback.print_exc()
     finally:
-        # Always reset speaking flag when done (allows wake word detection to resume)
+        # Tell avatar to leave speaking state (no timer: caller signals when response is complete)
+        if avatar_window:
+            avatar_window._allow_speaking_interrupt = False
+            avatar_window.signals.stop_speaking.emit()
         _is_speaking = False
 
 
@@ -1534,7 +1580,12 @@ def speak_direct(text: str, avatar_window=None, persona_key: Optional[str] = Non
             avatar_window._speaking_complete.clear()
             voice_id = _get_voice_id_for_persona(persona_key) or ""
             avatar_window.signals.speak_text.emit(text, voice_id)
-            avatar_window._speaking_complete.wait(timeout=30)
+            # Long timeout for debate; only stop when playback actually finished (wait returns True)
+            finished = avatar_window._speaking_complete.wait(timeout=120)
+            if finished:
+                avatar_window.signals.stop_speaking.emit()
+            else:
+                print("⚠️  Speak direct timed out; not emitting stop to avoid cutting off avatar.")
         elif AVATAR_AVAILABLE:
             voice_id = _get_voice_id_for_persona(persona_key) or ""
             avatar_speak_text(text, voice_id)
@@ -1555,25 +1606,100 @@ def _format_debate_history(history: list, max_items: int = 6) -> str:
 
 
 def extract_debate_topic(text: str) -> str:
+    """
+    Detect if the user wants to start a debate and extract the topic.
+    Handles many natural phrasings and transcription variations.
+    """
     if not text:
         return ""
     lowered = text.lower().strip()
-    prefixes = [
+    # Strip common leading filler so we can match debate triggers
+    import re
+    stripped = re.sub(r"^(so |well |um |uh |okay |ok |so we )?", "", lowered)
+
+    def normalize_topic(s: str) -> str:
+        """Remove leading on/about and trailing punctuation."""
+        s = s.strip(" .:,-?!;")
+        for prefix in ("on ", "about "):
+            if s.startswith(prefix):
+                s = s[len(prefix):].strip()
+                break
+        return s.strip(" .:,-?!;") or ""
+
+    # Phrases that must appear (anywhere) to consider it a debate request
+    debate_markers = [
         "debate on",
         "debate about",
         "have a debate on",
         "have a debate about",
         "let's debate",
         "lets debate",
+        "let us debate",
+        "want to debate",
+        "wanna debate",
+        "to debate",
+        "have a debate",
+        "start a debate",
+        "can we debate",
+        "could we debate",
+        "can you debate",
+        "could you debate",
+        "debate ",
+    ]
+
+    has_debate = any(m in stripped for m in debate_markers)
+
+    if not has_debate:
+        return ""
+
+    # Extract topic: prefer "debate on X" / "debate about X" (anywhere in text)
+    for phrase in ("debate on", "debate about"):
+        if phrase in stripped:
+            idx = stripped.find(phrase)
+            after = stripped[idx + len(phrase):].strip()
+            topic = normalize_topic(after)
+            if topic and len(topic) > 0:
+                return topic
+
+    # Then try prefix matches (longest first) so "have a debate about X" wins over "debate X"
+    prefixes = [
+        "have a debate about",
+        "have a debate on",
+        "let's debate on",
+        "lets debate on",
+        "let's debate about",
+        "lets debate about",
+        "debate on",
+        "debate about",
+        "want to debate on",
+        "want to debate about",
+        "have a debate",
+        "let's debate",
+        "lets debate",
+        "let us debate",
+        "start a debate",
+        "can we debate",
+        "could we debate",
+        "can you debate",
+        "could you debate",
+        "want to debate",
+        "wanna debate",
         "debate",
     ]
     for prefix in prefixes:
-        if lowered.startswith(prefix):
-            return text[len(prefix):].strip(" :,-")
-    if "debate on" in lowered:
-        return text.lower().split("debate on", 1)[1].strip(" :,-")
-    if "debate about" in lowered:
-        return text.lower().split("debate about", 1)[1].strip(" :,-")
+        if stripped.startswith(prefix):
+            raw = stripped[len(prefix):].strip()
+            topic = normalize_topic(raw)
+            if topic:
+                return topic
+
+    # Fallback: look for "debate" and take the rest as topic (e.g. "I want to debate freedom")
+    if "debate" in stripped:
+        idx = stripped.rfind("debate")  # take last "debate" so we get the clause
+        after = stripped[idx + 6:].strip()  # after "debate"
+        topic = normalize_topic(after)
+        if topic and len(topic.split()) <= 15:  # avoid grabbing a full sentence as topic
+            return topic
     return ""
 
 
@@ -1624,6 +1750,20 @@ def run_debate(topic: str, persona_keys: list, avatar_windows: list = None, roun
                         av["window"].stop_thinking()
                 except Exception:
                     pass
+    # Debate mode: after each avatar stops speaking, go to thinking (not idle) for smooth transition
+    if avatar_windows:
+        for av in avatar_windows:
+            try:
+                av["window"]._transition_to_thinking_after_speak = True
+            except Exception:
+                pass
+        # Put all avatars in thinking so "others" are visible before first speaker
+        for av in avatar_windows:
+            try:
+                av["window"].start_thinking()
+            except Exception:
+                pass
+        time.sleep(0.2)  # Let main thread process start_thinking before we continue
     for _ in range(rounds):
         for persona_key in persona_keys:
             persona_name = PERSONAS[persona_key]["name"]
@@ -1640,6 +1780,7 @@ def run_debate(topic: str, persona_keys: list, avatar_windows: list = None, roun
                         break
                 if target:
                     _set_thinking_for_others(persona_key, True)
+                    time.sleep(0.15)  # Let main thread show thinking on others before speaker starts
                     # Ensure current speaker is not in thinking state
                     try:
                         target["window"].stop_thinking()
@@ -1650,10 +1791,11 @@ def run_debate(topic: str, persona_keys: list, avatar_windows: list = None, roun
                     speak_direct(response, persona_key=persona_key)
             else:
                 speak_direct(response, persona_key=persona_key)
-    # Debate finished: stop all thinking animations
+    # Debate finished: clear flag and stop all thinking animations
     if avatar_windows:
         for av in avatar_windows:
             try:
+                av["window"]._transition_to_thinking_after_speak = False
                 av["window"].stop_thinking()
             except Exception:
                 pass
@@ -1752,14 +1894,8 @@ def voice_loop():
                         
                         # Check for goodbye phrases to exit active mode
                         if is_goodbye_phrase(question_lower):
-                            farewell_phrases = [
-                                "Alright, talk soon.",
-                                "Sure, I'm here if you need me.",
-                                "Okay, back to listening.",
-                                "Sounds good. I'm here."
-                            ]
                             import random
-                            farewell = random.choice(farewell_phrases)
+                            farewell = random.choice(FAREWELL_PHRASES)
                             print(f"👋 {persona_name}: {farewell}")
                             speak_direct(farewell, persona_key=persona)
                             break
@@ -1801,14 +1937,8 @@ def voice_loop():
             # If question was provided with wake word, process it directly
             question_lower = question.lower().strip()
             if is_goodbye_phrase(question_lower):
-                farewell_phrases = [
-                    "Alright, talk soon.",
-                    "Sure, I'm here if you need me.",
-                    "Okay, back to listening.",
-                    "Sounds good. I'm here."
-                ]
                 import random
-                farewell = random.choice(farewell_phrases)
+                farewell = random.choice(FAREWELL_PHRASES)
                 print(f"👋 {farewell}")
                 speak_direct(farewell, persona_key=persona)
                 continue
@@ -1845,14 +1975,8 @@ def voice_loop():
                     
                     # Check for goodbye phrases to exit active mode
                     if is_goodbye_phrase(question_lower):
-                        farewell_phrases = [
-                            "Alright, talk soon.",
-                            "Sure, I'm here if you need me.",
-                            "Okay, back to listening.",
-                            "Sounds good. I'm here."
-                        ]
                         import random
-                        farewell = random.choice(farewell_phrases)
+                        farewell = random.choice(FAREWELL_PHRASES)
                         print(f"👋 {persona_name}: {farewell}")
                         speak_direct(farewell, persona_key=persona)
                         break
@@ -2014,14 +2138,8 @@ def multi_avatar_voice_loop(avatar_windows):
                         
                         # Check for goodbye phrases to exit active mode
                         if is_goodbye_phrase(question_lower):
-                            farewell_phrases = [
-                                "Alright, talk soon.",
-                                "Sure, I'm here if you need me.",
-                                "Okay, back to listening.",
-                                "Sounds good. I'm here."
-                            ]
                             import random
-                            farewell = random.choice(farewell_phrases)
+                            farewell = random.choice(FAREWELL_PHRASES)
                             print(f"👋 {persona_name}: {farewell}")
                             speak_direct(farewell, avatar_window=target_avatar['window'], persona_key=detected_persona)
                             break
@@ -2057,14 +2175,8 @@ def multi_avatar_voice_loop(avatar_windows):
             # If question was provided with wake word, process it directly
             question_lower = question.lower().strip()
             if is_goodbye_phrase(question_lower):
-                farewell_phrases = [
-                    "Alright, talk soon.",
-                    "Sure, I'm here if you need me.",
-                    "Okay, back to listening.",
-                    "Sounds good. I'm here."
-                ]
                 import random
-                farewell = random.choice(farewell_phrases)
+                farewell = random.choice(FAREWELL_PHRASES)
                 print(f"👋 {farewell}")
                 speak_direct(farewell, avatar_window=target_avatar['window'], persona_key=detected_persona)
                 continue
@@ -2108,22 +2220,12 @@ def multi_avatar_voice_loop(avatar_windows):
                     
                     # Check for goodbye phrases to exit active mode
                     if is_goodbye_phrase(question_lower):
-                        farewell_phrases = [
-                            "Alright, talk soon.",
-                            "Sure, I'm here if you need me.",
-                            "Okay, back to listening.",
-                            "Sounds good. I'm here."
-                        ]
                         import random
-                        farewell = random.choice(farewell_phrases)
+                        farewell = random.choice(FAREWELL_PHRASES)
                         print(f"👋 {persona_name}: {farewell}")
-                        get_and_speak_response(
-                            farewell,
-                            detected_persona,
-                            avatar_window=target_avatar['window']
-                        )
+                        speak_direct(farewell, avatar_window=target_avatar['window'], persona_key=detected_persona)
                         break
-                    
+
                     # Process the question
                     print(f"🎯 {persona_name} responding...")
                     respond_humanlike(question, detected_persona, avatar_window=target_avatar['window'])
