@@ -66,6 +66,9 @@ class Settings(BaseSettings):
     whisper_model: str = "base"  # Options: tiny, base, small, medium, large-v2, large-v3
     use_vad: bool = True  # Use Silero VAD for voice activity detection
     vad_threshold: float = 0.5  # VAD threshold (0.0 to 1.0)
+    # Interrupt sensitivity: 0.0 = very sensitive (easy to trigger), 1.0 = very strict (fewer false positives)
+    interrupt_sensitivity: float = 0.1  # Lower = easier to interrupt avatar by speaking
+    interrupt_debug: bool = False  # Log when interrupt listener starts/triggers (for troubleshooting)
     
     # Zoom SDK Configuration (optional - for meeting integration)
     zoom_account_id: Optional[str] = None

@@ -672,19 +672,19 @@ if PYQT5_AVAILABLE:
             """Start a background thread that sets _interrupt_speaking when user speaks (VAD)."""
             import sounddevice as sd
             import numpy as np
+            from src.config import settings
             self._interrupt_speaking = False
             self._interrupt_listener_stop.clear()
-            # Use the default input device sample rate for maximum compatibility.
-            # Some devices refuse 16kHz while output is playing; that breaks interrupts entirely.
-            try:
-                sample_rate = int(sd.query_devices(None, "input")["default_samplerate"])
-            except Exception:
-                sample_rate = 16000
+            # Use 16kHz to match rest of voice pipeline (some devices refuse other rates during playback)
+            sample_rate = 16000
             chunk_duration_s = 0.1
             chunk_samples = max(256, int(chunk_duration_s * sample_rate))
-            # Balance: enough sustained voice to avoid TTS bleed, low enough bar so "stop" works
-            consecutive_voice_chunks = 4   # ~0.4s of voice
-            grace_chunks = 3                # ignore first ~0.3s after playback start
+            # interrupt_sensitivity: 0.0 = very easy to interrupt, 1.0 = strict (fewer false positives)
+            sens = getattr(settings, "interrupt_sensitivity", 0.3)
+            min_threshold = 0.008 + sens * 0.022
+            noise_mult = 1.8 + sens * 1.7
+            consecutive_voice_chunks = max(3, int(5 - sens * 2))
+            grace_chunks = max(2, int(4 - sens * 2))
             
             def _listen():
                 try:
@@ -693,6 +693,8 @@ if PYQT5_AVAILABLE:
                     noise_floor = 0.0
                     alpha = 0.10
                     with sd.InputStream(samplerate=sample_rate, channels=1, dtype="float32", blocksize=chunk_samples) as stream:
+                        if getattr(settings, "interrupt_debug", False) or settings.debug:
+                            print("🎤 Interrupt listener started (speak to stop avatar)")
                         while not self._interrupt_listener_stop.is_set():
                             chunk, _ = stream.read(chunk_samples)
                             if self._interrupt_listener_stop.is_set():
@@ -706,17 +708,17 @@ if PYQT5_AVAILABLE:
                                 noise_floor = rms
                             else:
                                 noise_floor = (1.0 - alpha) * noise_floor + alpha * rms
-                            # Low enough so "stop" / talking over avatar triggers; above typical bleed
-                            energy_threshold = max(0.018, noise_floor * 2.6)
+                            energy_threshold = max(min_threshold, noise_floor * noise_mult)
                             if rms > energy_threshold:
                                 voice_count += 1
                                 if voice_count >= consecutive_voice_chunks:
                                     self._interrupt_speaking = True
+                                    if getattr(settings, "interrupt_debug", False) or settings.debug:
+                                        print("⏹️  Interrupt triggered (user spoke)")
                                     break
                             else:
                                 voice_count = 0
                 except Exception as e:
-                    # If we can't open the mic while output is playing, interrupts won't work.
                     try:
                         print(f"⚠️  Interrupt listener unavailable (mic may be in use elsewhere): {e}")
                     except Exception:
