@@ -158,19 +158,19 @@ start_zoom_meeting() {
 
 start_google_meet() {
     if [ -z "$2" ]; then
-        echo -e "${RED}❌ Missing Google Meet code${NC}"
-        echo -e "   Usage: ./run.sh google-meet <meeting-code>"
+        echo -e "${RED}Missing Google Meet code${NC}"
+        echo -e "   Usage: ./run.sh google-meet <meeting-code> [--no-obs] [--name \"Display Name\"]"
         exit 1
     fi
 
     MEETING_CODE="$2"
+    shift 2
 
-    echo -e "${YELLOW}🎥 Starting Google Meet Mode for meeting ${MEETING_CODE}...${NC}"
+    echo -e "${YELLOW}Starting Google Meet Mode for meeting ${MEETING_CODE}...${NC}"
 
     activate_venv
 
-    # Run Google Meet mode
-    python -m src.meeting_platforms.google_meet_mode "$MEETING_CODE"
+    python -m src.meeting_platforms.google_meet_mode "$MEETING_CODE" "$@"
 }
 
 stop_all() {
@@ -310,7 +310,7 @@ case "$1" in
         echo "  ./run.sh voice           - Start voice interaction with avatar"
         echo "  ./run.sh meeting         - Start meeting mode (virtual camera + microphone)"
         echo "  ./run.sh zoom-meeting <id> [password] - Join Zoom meeting with avatars"
-        echo "  ./run.sh google-meet <code> - Join Google Meet with avatars"
+        echo "  ./run.sh google-meet <code> [--no-obs] [--name \"Name\"] - Join Google Meet (--no-obs = no OBS)"
         echo "  ./run.sh stop            - Stop all running instances"
         echo "  ./run.sh status          - Check status of all components"
         echo "  ./run.sh restart         - Restart everything"

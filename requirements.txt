@@ -34,8 +34,9 @@ PyQt5>=5.15.0  # GUI for avatar animation window
 # Meeting Integration (optional - for Zoom/Google Meet/Teams)
 sounddevice>=0.4.6  # Audio I/O for virtual microphone
 soundfile>=0.12.1  # Audio file handling
-pyvirtualcam>=0.12.0  # Virtual camera (optional - OBS Virtual Camera is recommended)
+pyvirtualcam>=0.12.0  # Virtual camera (no-OBS mode)
 Pillow>=10.0.0  # Image processing for frame capture
+playwright>=1.40.0  # Browser automation for Google Meet (no-OBS join)
 
 # HTTP Requests
 requests>=2.31.0

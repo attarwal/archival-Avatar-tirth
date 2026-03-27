@@ -551,9 +551,28 @@ if PYQT5_AVAILABLE:
             # Cancel any pending stop timer (more speech is coming)
             if self._stop_speaking_timer.isActive():
                 self._stop_speaking_timer.stop()
-            
+            # Show only the current sentence as a subtitle (movie-style).
+            # This keeps 1–2 lines visible instead of long paragraphs.
             if caption_text and hasattr(self, "caption_label"):
-                self.caption_label.setText(caption_text.strip())
+                text = caption_text.strip()
+                # Split on sentence boundaries and take the last non-empty fragment.
+                import re
+                parts = re.split(r"([.!?])", text)
+                sentence = text
+                if parts and len(parts) > 1:
+                    # Reconstruct sentences: token + following punctuation
+                    sentences = []
+                    for i in range(0, len(parts) - 1, 2):
+                        s = (parts[i] + parts[i + 1]).strip()
+                        if s:
+                            sentences.append(s)
+                    if sentences:
+                        sentence = sentences[-1]
+                # Hard cap to avoid three+ lines on small windows.
+                max_chars = 140
+                if len(sentence) > max_chars:
+                    sentence = sentence[-max_chars:]
+                self.caption_label.setText(sentence)
             
             self._media_fallback_active = False
             # Speaking overrides thinking state
@@ -675,16 +694,53 @@ if PYQT5_AVAILABLE:
             from src.config import settings
             self._interrupt_speaking = False
             self._interrupt_listener_stop.clear()
-            # Use 16kHz to match rest of voice pipeline (some devices refuse other rates during playback)
-            sample_rate = 16000
-            chunk_duration_s = 0.1
+            # Faster checks for lower interrupt latency.
+            chunk_duration_s = 0.05
+            target_vad_rate = 16000
+            # Prefer 16kHz for Silero VAD; fallback to device default if stream creation fails.
+            sample_rate = target_vad_rate
+            try:
+                dev_sr = int(sd.query_devices(None, "input").get("default_samplerate", target_vad_rate))
+            except Exception:
+                dev_sr = target_vad_rate
             chunk_samples = max(256, int(chunk_duration_s * sample_rate))
             # interrupt_sensitivity: 0.0 = very easy to interrupt, 1.0 = strict (fewer false positives)
             sens = getattr(settings, "interrupt_sensitivity", 0.3)
-            min_threshold = 0.008 + sens * 0.022
-            noise_mult = 1.8 + sens * 1.7
-            consecutive_voice_chunks = max(3, int(5 - sens * 2))
-            grace_chunks = max(2, int(4 - sens * 2))
+            min_threshold = 0.007 + sens * 0.018
+            noise_mult = 1.75 + sens * 1.7
+            # Target ~4-5 words before interrupt triggers.
+            consecutive_voice_chunks = max(2, int(4 - sens * 2))
+            # Keep a short startup guard against speaker bleed.
+            grace_chunks = max(3, int(7 - sens * 3))
+
+            # Optional Silero VAD (more robust than raw energy when available).
+            vad_model = getattr(self, "_interrupt_vad_model", None)
+            torch = None
+            if vad_model is None:
+                try:
+                    from silero_vad import load_silero_vad
+                    vad_model = load_silero_vad()
+                    self._interrupt_vad_model = vad_model
+                except Exception:
+                    vad_model = False  # Cache negative result to avoid repeated heavy imports.
+                    self._interrupt_vad_model = False
+            if vad_model:
+                try:
+                    import torch as _torch
+                    torch = _torch
+                except Exception:
+                    torch = None
+
+            def _resample_to_16k(chunk_arr: np.ndarray, src_rate: int) -> np.ndarray:
+                if src_rate == target_vad_rate:
+                    return chunk_arr
+                if chunk_arr.size <= 1:
+                    return chunk_arr
+                duration = chunk_arr.size / float(src_rate)
+                out_len = max(1, int(duration * target_vad_rate))
+                in_x = np.linspace(0.0, 1.0, num=chunk_arr.size, dtype=np.float32)
+                out_x = np.linspace(0.0, 1.0, num=out_len, dtype=np.float32)
+                return np.interp(out_x, in_x, chunk_arr).astype(np.float32)
             
             def _listen():
                 try:
@@ -692,24 +748,68 @@ if PYQT5_AVAILABLE:
                     chunks_after_grace = 0
                     noise_floor = 0.0
                     alpha = 0.10
-                    with sd.InputStream(samplerate=sample_rate, channels=1, dtype="float32", blocksize=chunk_samples) as stream:
+                    stream = None
+                    active_sr = sample_rate
+                    # Attempt 16k first; fallback to device sample rate for compatibility.
+                    try:
+                        stream = sd.InputStream(
+                            samplerate=sample_rate,
+                            channels=1,
+                            dtype="float32",
+                            blocksize=chunk_samples,
+                        )
+                        stream.start()
+                    except Exception:
+                        active_sr = dev_sr
+                        chunk_samples_fallback = max(256, int(chunk_duration_s * active_sr))
+                        stream = sd.InputStream(
+                            samplerate=active_sr,
+                            channels=1,
+                            dtype="float32",
+                            blocksize=chunk_samples_fallback,
+                        )
+                        stream.start()
+                        if getattr(settings, "interrupt_debug", False) or settings.debug:
+                            print(f"🎤 Interrupt listener using fallback sample rate: {active_sr}")
+
+                    with stream:
                         if getattr(settings, "interrupt_debug", False) or settings.debug:
                             print("🎤 Interrupt listener started (speak to stop avatar)")
                         while not self._interrupt_listener_stop.is_set():
-                            chunk, _ = stream.read(chunk_samples)
+                            # Read current stream blocksize each loop.
+                            read_n = chunk_samples if active_sr == sample_rate else max(256, int(chunk_duration_s * active_sr))
+                            chunk, _ = stream.read(read_n)
                             if self._interrupt_listener_stop.is_set():
                                 break
                             chunks_after_grace += 1
                             if chunks_after_grace <= grace_chunks:
                                 voice_count = 0
                                 continue
-                            rms = float(np.sqrt(np.mean(chunk.astype(np.float64) ** 2)))
+                            chunk_flat = chunk.astype(np.float32).flatten()
+                            rms = float(np.sqrt(np.mean(chunk_flat.astype(np.float64) ** 2)))
                             if noise_floor == 0.0:
                                 noise_floor = rms
                             else:
                                 noise_floor = (1.0 - alpha) * noise_floor + alpha * rms
-                            energy_threshold = max(min_threshold, noise_floor * noise_mult)
-                            if rms > energy_threshold:
+
+                            speech_detected = False
+                            if vad_model is not None and torch is not None:
+                                try:
+                                    vad_in = _resample_to_16k(chunk_flat, active_sr)
+                                    speech_prob = float(vad_model(torch.from_numpy(vad_in), target_vad_rate))
+                                    # VAD alone is not enough; also gate on energy above noise
+                                    # to avoid interrupting on avatar's own speaker bleed.
+                                    vad_hit = speech_prob >= 0.45
+                                    vad_energy_gate = rms > max(min_threshold * 1.2, noise_floor * (1.2 + sens * 0.75))
+                                    speech_detected = vad_hit and vad_energy_gate
+                                except Exception:
+                                    speech_detected = False
+
+                            if not speech_detected:
+                                energy_threshold = max(min_threshold, noise_floor * noise_mult)
+                                speech_detected = rms > energy_threshold
+
+                            if speech_detected:
                                 voice_count += 1
                                 if voice_count >= consecutive_voice_chunks:
                                     self._interrupt_speaking = True

@@ -568,7 +568,7 @@ def detect_wake_word(active_persona_keys: list = None, max_wait_time: float = 30
     # IMPROVEMENT #2: Minimum listening commitment
     # Track when speech starts - commit to listening for minimum time
     speech_start_time = None
-    min_listening_duration = 1.3  # commit window after speech starts
+    min_listening_duration = 1.5  # slightly longer commit window after speech starts
     required_silence_after = 0.7  # need this silence to stop after commit window
     recent_energy_history = []  # For sound-based detection
     last_voice_time = None
@@ -746,6 +746,35 @@ def detect_wake_word(active_persona_keys: list = None, max_wait_time: float = 30
                     # Debug: show what was transcribed (only if not a hallucination)
                     if text:
                         print(f"\n🔍 Heard: '{text}'")
+
+                    # Fast-path: explicit wake phrases should trigger immediately.
+                    # This avoids missing "hey alexis ..." while longer ambient speech is being processed.
+                    import re
+                    normalized_text = re.sub(r"[^\w\s]", " ", text_lower)
+                    normalized_text = " ".join(normalized_text.split())
+                    explicit_patterns = {
+                        "tocqueville": [
+                            r"\b(?:hey|hi|hello)\s+(?:alexis|alex|alexes|alexus|tocqueville|toc)\b",
+                        ],
+                        "kant": [
+                            r"\b(?:hey|hi|hello)\s+(?:immanuel|emmanuel|emanuel|manuel|manual|kant)\b",
+                        ],
+                        "weber": [
+                            r"\b(?:hey|hi|hello)\s+(?:weber|max|webber)\b",
+                        ],
+                    }
+                    for persona_key, patterns in explicit_patterns.items():
+                        if active_persona_keys and persona_key not in active_persona_keys:
+                            continue
+                        if any(re.search(pat, normalized_text) for pat in patterns):
+                            if visual_feedback_callback:
+                                try:
+                                    visual_feedback_callback(persona_key)
+                                except Exception:
+                                    pass
+                            print(f"\n✅ Wake word detected (explicit phrase) → {persona_key}")
+                            return_chunk = combined_audio if combined_audio is not None else chunk
+                            return True, persona_key, return_chunk
                     
                     # Check if we just detected "hey" alone (potential start of wake word)
                     if not potential_hey_detected:
@@ -1286,6 +1315,51 @@ def _append_conversation_log(persona_name: str, question: str, answer: str):
     except Exception as e:
         print(f"⚠️  Could not write conversation log: {e}")
 
+
+# Debate transcripts (separate from single-avatar Q&A in conversation_log.txt)
+_DEBATE_LOG_PATH = Path("notes/debate_log.txt")
+
+
+def _debate_log_session_start(topic: str, persona_keys: list) -> None:
+    """Write header for a new debate session."""
+    try:
+        _DEBATE_LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
+        ts = time.strftime("%Y-%m-%d %H:%M:%S")
+        names = ", ".join(PERSONAS[p]["name"] for p in persona_keys if p in PERSONAS)
+        header = (
+            f"\n{'=' * 60}\n"
+            f"[DEBATE {ts}]\n"
+            f"Topic: {topic.strip()}\n"
+            f"Participants: {names}\n"
+            f"{'-' * 60}\n"
+        )
+        _DEBATE_LOG_PATH.open("a", encoding="utf-8").write(header)
+    except Exception as e:
+        print(f"⚠️  Could not write debate log (header): {e}")
+
+
+def _debate_log_turn(speaker: str, text: str) -> None:
+    """Append one speaker turn to the debate log."""
+    if not text or not str(text).strip():
+        return
+    try:
+        _DEBATE_LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
+        entry = f"{speaker}: {str(text).strip()}\n"
+        _DEBATE_LOG_PATH.open("a", encoding="utf-8").write(entry)
+    except Exception as e:
+        print(f"⚠️  Could not write debate log (turn): {e}")
+
+
+def _debate_log_session_end(reason: str = "completed") -> None:
+    """Write footer line after a debate session."""
+    try:
+        ts = time.strftime("%Y-%m-%d %H:%M:%S")
+        line = f"{'-' * 60}\n[Session end {ts}] {reason}\n"
+        _DEBATE_LOG_PATH.open("a", encoding="utf-8").write(line)
+    except Exception as e:
+        print(f"⚠️  Could not write debate log (footer): {e}")
+
+
 # Phrases that should end active conversation and return to wake word listening.
 GOODBYE_PHRASES = [
     "thank you", "thanks", "thankyou", "thanks a lot", "thanks so much",
@@ -1316,6 +1390,166 @@ def is_goodbye_phrase(text: str) -> bool:
     if len(words) <= 5 and ("thank" in normalized or "thanks" in normalized or "bye" in normalized):
         return True
     return False
+
+
+def is_wake_or_greeting_only(text: str, persona_key: str) -> bool:
+    """
+    True when the utterance is only wake/greeting noise, e.g.:
+    - "hey alexis"
+    - "hey alexis hey"
+    - "hello immanuel"
+    This prevents long LLM answers to non-questions.
+    """
+    if not text:
+        return True
+    import re
+    normalized = re.sub(r"[^\w\s]", " ", text.lower())
+    tokens = [t for t in normalized.split() if t]
+    if not tokens:
+        return True
+
+    generic = {"hey", "hi", "hello", "yo", "ok", "okay", "there"}
+    persona_aliases = {
+        "tocqueville": {"alexis", "alex", "alexes", "alexus", "tocqueville", "toc"},
+        "kant": {"immanuel", "emmanuel", "emanuel", "manuel", "manual", "kant"},
+        "weber": {"weber", "webber", "max"},
+    }
+    allowed = set(generic)
+    allowed.update(persona_aliases.get((persona_key or "").lower(), set()))
+
+    # If all words are greetings/name aliases, treat as wake-only.
+    if all(tok in allowed for tok in tokens):
+        return True
+
+    # Short utterances that are mostly greetings should still be treated as wake-only.
+    if len(tokens) <= 6:
+        allowed_count = sum(1 for tok in tokens if tok in allowed)
+        if allowed_count >= max(1, len(tokens) - 1):
+            return True
+
+    return False
+
+
+def _allow_structural_refs(user_text: str) -> bool:
+    """Allow chapter/volume/page mentions only when user explicitly asks for references."""
+    if not user_text:
+        return False
+    lowered = user_text.lower()
+    trigger_phrases = [
+        "chapter", "volume", "book ", "section", "part ", "page", "pages",
+        "cite", "citation", "reference", "where exactly", "which chapter",
+        "which volume", "source", "line number", "line numbers",
+    ]
+    return any(p in lowered for p in trigger_phrases)
+
+
+def _strip_structural_refs(text: str) -> str:
+    """Remove chapter/volume/book/page style references from spoken output."""
+    if not text:
+        return ""
+    import re
+    cleaned = text
+    # Parenthetical structural references, e.g. "(Book II, Chapter 3)"
+    cleaned = re.sub(
+        r"\((?:[^)]*\b(?:book|volume|vol\.?|chapter|ch\.?|section|sec\.?|part|page|pp\.)\b[^)]*)\)",
+        "",
+        cleaned,
+        flags=re.IGNORECASE,
+    )
+    # Inline structural references, e.g. "in chapter 3", "Book II", "Vol. 1", "page 42"
+    cleaned = re.sub(
+        r"\b(?:in|from|see|as discussed in|according to)?\s*"
+        r"(?:book|volume|vol\.?|chapter|ch\.?|section|sec\.?|part|page|pp\.)\s*"
+        r"[ivxlcdm\d]+(?:\s*(?:,|and|to|-)\s*[ivxlcdm\d]+)*\b",
+        "",
+        cleaned,
+        flags=re.IGNORECASE,
+    )
+    # Cleanup punctuation/spacing artifacts
+    cleaned = re.sub(r"\s{2,}", " ", cleaned)
+    cleaned = re.sub(r"\s+([,.;:!?])", r"\1", cleaned)
+    cleaned = re.sub(r"([,.;:]){2,}", r"\1", cleaned)
+    return cleaned.strip()
+
+
+def _is_negative_resume(text: str) -> bool:
+    """True when user says 'no' / 'continue', meaning resume prior flow."""
+    if not text:
+        return False
+    import re
+    normalized = re.sub(r"[^\w\s]", " ", text.lower())
+    normalized = " ".join(normalized.split())
+    short = normalized.strip()
+    negatives = {
+        "no",
+        "nope",
+        "nah",
+        "nothing",
+        "nothing else",
+        "its okay",
+        "it's okay",
+        "all good",
+        "carry on",
+        "continue",
+        "go on",
+        "never mind",
+        "nevermind",
+    }
+    if short in negatives:
+        return True
+    return short.startswith("no ") or short.startswith("continue ") or short.startswith("go on ")
+
+
+def is_end_debate_phrase(text: str) -> bool:
+    """Detect explicit user intent to stop debate mode."""
+    if not text:
+        return False
+    import re
+    normalized = re.sub(r"[^\w\s]", " ", text.lower())
+    normalized = " ".join(normalized.split())
+    phrases = [
+        "end debate",
+        "stop debate",
+        "finish debate",
+        "close debate",
+        "wrap up debate",
+        "end the debate",
+        "stop the debate",
+        "finish the debate",
+        "close the debate",
+        "wrap up the debate",
+        "lets end debate",
+        "let us end debate",
+    ]
+    return any(p in normalized for p in phrases)
+
+
+def _capture_interruption_followup(
+    persona_key: str,
+    avatar_window=None,
+    avatar_windows: list = None,
+) -> Optional[str]:
+    """
+    After an interrupt, ask for user interjection and capture it.
+    Returns:
+      - ""  => user said "no"/resume
+      - text => user provided an interjection/question
+      - None => no clear input captured
+    """
+    ask_line = "Sorry, you were saying something?"
+    speak_direct(ask_line, avatar_window=avatar_window, persona_key=persona_key)
+    user_text, _ = listen_for_question(
+        [persona_key],
+        require_wake_word=False,
+        avatar_window=avatar_window,
+        avatar_windows=avatar_windows,
+    )
+    user_text = (user_text or "").strip()
+    if not user_text:
+        return None
+    if _is_negative_resume(user_text):
+        return ""
+    return user_text
 
 
 # Short closing lines when user says thanks/bye (max ~10 words)
@@ -1397,13 +1631,8 @@ def _debate_humor_intro(topic: str, persona_key: str) -> str:
 
 
 def respond_humanlike(question: str, persona_key: str, avatar_window=None):
-    """Speak a human acknowledgement, then answer normally."""
-    speak_direct(
-        _human_question_ack(persona_key, question=question),
-        avatar_window=avatar_window,
-        persona_key=persona_key,
-    )
-    get_and_speak_response(question, persona_key, avatar_window=avatar_window)
+    """Answer normally without an extra pre-greeting line."""
+    return get_and_speak_response(question, persona_key, avatar_window=avatar_window)
 
 
 def start_debate_humanlike(topic: str, starter_persona_key: str, persona_keys: list, avatar_window=None, avatar_windows: list = None):
@@ -1419,12 +1648,14 @@ def start_debate_humanlike(topic: str, starter_persona_key: str, persona_keys: l
     run_debate(topic, persona_keys, avatar_windows=avatar_windows, rounds=2)
 
 
-def _clean_tts_chunk(text: str) -> str:
+def _clean_tts_chunk(text: str, allow_structural_refs: bool = False) -> str:
     """Remove leading punctuation/noise that sounds glitchy in TTS."""
     if not text:
         return ""
     import re
     cleaned = re.sub(r"^[\s\.,;:!?-]+", "", text).strip()
+    if not allow_structural_refs:
+        cleaned = _strip_structural_refs(cleaned)
     # Skip tiny fragments that often become audible clicks/noise.
     if len(cleaned) < 2:
         return ""
@@ -1459,11 +1690,13 @@ def get_and_speak_response(question: str, persona_key: str = "tocqueville", avat
     
     persona_name = PERSONAS[persona_key]['name']
     persona = {"key": persona_key, "name": persona_name}
+    allow_structural_refs = _allow_structural_refs(question)
     
     print(f"\n💬 {persona_name} is responding...")
     sys.stdout.flush()
     
     # Stream response and speak as we get it (like real conversation)
+    was_interrupted = False
     try:
         # Start thinking animation during retrieval
         if avatar_window:
@@ -1477,6 +1710,11 @@ def get_and_speak_response(question: str, persona_key: str = "tocqueville", avat
         
         # Start speaking as soon as we have a sentence
         for chunk in synthesize_answer_streaming(question, persona, mode="avatar"):
+            # Hard-cancel: if user has already started speaking, stop generating more TTS
+            if avatar_window and getattr(avatar_window, "_interrupt_speaking", False):
+                avatar_window._speaking_was_interrupted = True
+                was_interrupted = True
+                break
             full_answer += chunk
             sentence_buffer += chunk
             if not thinking_stopped:
@@ -1491,7 +1729,10 @@ def get_and_speak_response(question: str, persona_key: str = "tocqueville", avat
             parts = re.split(r'(?<=[.!?,])\s+', sentence_buffer)
             if len(parts) >= 2:  # At least one complete phrase (ended by . ! ? or ,)
                 complete_sentence = parts[0]
-                complete_sentence = _clean_tts_chunk(complete_sentence)
+                complete_sentence = _clean_tts_chunk(
+                    complete_sentence,
+                    allow_structural_refs=allow_structural_refs,
+                )
                 if complete_sentence:
                     # Speak with animation (uses main-thread TTS on macOS)
                     if avatar_window:
@@ -1501,6 +1742,7 @@ def get_and_speak_response(question: str, persona_key: str = "tocqueville", avat
                         avatar_window.signals.speak_text.emit(complete_sentence.strip(), voice_id)
                         avatar_window._speaking_complete.wait(timeout=60)
                         if getattr(avatar_window, "_speaking_was_interrupted", False):
+                            was_interrupted = True
                             break
                     elif AVATAR_AVAILABLE:
                         voice_id = _get_voice_id_for_persona(persona_key) or ""
@@ -1517,9 +1759,13 @@ def get_and_speak_response(question: str, persona_key: str = "tocqueville", avat
         
         # Speak any remaining text (skip if user interrupted)
         if getattr(avatar_window, "_speaking_was_interrupted", False) if avatar_window else False:
+            was_interrupted = True
             print("\n⏹️  Interrupted by user.")
         else:
-            sentence_buffer = _clean_tts_chunk(sentence_buffer)
+            sentence_buffer = _clean_tts_chunk(
+                sentence_buffer,
+                allow_structural_refs=allow_structural_refs,
+            )
             if sentence_buffer:
                 if avatar_window:
                     avatar_window._speaking_complete.clear()
@@ -1569,23 +1815,34 @@ def get_and_speak_response(question: str, persona_key: str = "tocqueville", avat
             avatar_window._allow_speaking_interrupt = False
             avatar_window.signals.stop_speaking.emit()
         _is_speaking = False
+    return was_interrupted
 
 
 def speak_direct(text: str, avatar_window=None, persona_key: Optional[str] = None):
     """Speak a short acknowledgement without invoking the LLM."""
     if not text:
-        return
+        return False
+    was_interrupted = False
     try:
         if avatar_window:
+            # Enable interrupt-on-speech for direct utterances as well (e.g. debate, acknowledgments).
+            avatar_window._allow_speaking_interrupt = True
+            avatar_window._speaking_was_interrupted = False
             avatar_window._speaking_complete.clear()
             voice_id = _get_voice_id_for_persona(persona_key) or ""
             avatar_window.signals.speak_text.emit(text, voice_id)
-            # Long timeout for debate; only stop when playback actually finished (wait returns True)
+            # Long timeout for debate; break early if user interrupted.
             finished = avatar_window._speaking_complete.wait(timeout=120)
-            if finished:
+            interrupted_now = bool(getattr(avatar_window, "_speaking_was_interrupted", False))
+            if interrupted_now:
+                print("⏹️  Direct speech interrupted by user.")
+                avatar_window.signals.stop_speaking.emit()
+                was_interrupted = True
+            elif finished:
                 avatar_window.signals.stop_speaking.emit()
             else:
                 print("⚠️  Speak direct timed out; not emitting stop to avoid cutting off avatar.")
+            avatar_window._allow_speaking_interrupt = False
         elif AVATAR_AVAILABLE:
             voice_id = _get_voice_id_for_persona(persona_key) or ""
             avatar_speak_text(text, voice_id)
@@ -1595,6 +1852,7 @@ def speak_direct(text: str, avatar_window=None, persona_key: Optional[str] = Non
             speak_text(text, voice_gender="male", voice_id=voice_id, use_gtts=False)
     except Exception as e:
         print(f"⚠️  Direct speak error: {e}")
+    return was_interrupted
 
 
 def _format_debate_history(history: list, max_items: int = 6) -> str:
@@ -1603,6 +1861,99 @@ def _format_debate_history(history: list, max_items: int = 6) -> str:
     trimmed = history[-max_items:]
     lines = [f"- {h['persona_name']}: {h['text'].strip()}" for h in trimmed]
     return "\n".join(lines)
+
+
+def _format_persona_history(history: list, persona_key: str, self_items: int = 3, other_items: int = 3) -> tuple[str, str]:
+    """Return (self_history_block, other_history_block) for debate memory."""
+    self_turns = [h for h in history if h.get("persona_key") == persona_key][-self_items:]
+    other_turns = [h for h in history if h.get("persona_key") != persona_key][-other_items:]
+
+    if self_turns:
+        self_block = "\n".join([f"- {h['persona_name']}: {h['text'].strip()}" for h in self_turns])
+    else:
+        self_block = "None yet."
+
+    if other_turns:
+        other_block = "\n".join([f"- {h['persona_name']}: {h['text'].strip()}" for h in other_turns])
+    else:
+        other_block = "None yet."
+
+    return self_block, other_block
+
+
+def _responses_mean_agreement(topic: str, a_name: str, a_text: str, b_name: str, b_text: str) -> bool:
+    """
+    Judge whether two debate responses are substantively aligned.
+    Returns True only for clear, explicit consensus.
+    If there is any meaningful nuance/disagreement signal, return False.
+    """
+    def _contains_any(text: str, phrases: list[str]) -> bool:
+        t = (text or "").lower()
+        return any(p in t for p in phrases)
+
+    # Be conservative: only early-stop when both turns explicitly signal agreement
+    # and neither contains contrast/disagreement markers.
+    agree_cues = [
+        "i agree", "we agree", "i concur", "i share", "in agreement",
+        "common ground", "shared view", "similarly", "likewise",
+    ]
+    contrast_cues = [
+        "however", "but", "yet", "although", "though", "whereas",
+        "on the other hand", "i disagree", "i differ", "i diverge",
+        "not entirely", "partly", "to some extent", "tension", "nuance",
+        "still", "nevertheless", "nonetheless", "in contrast",
+    ]
+
+    a_has_agree = _contains_any(a_text, agree_cues)
+    b_has_agree = _contains_any(b_text, agree_cues)
+    a_has_contrast = _contains_any(a_text, contrast_cues)
+    b_has_contrast = _contains_any(b_text, contrast_cues)
+
+    # No explicit agreement on both sides -> keep debating.
+    if not (a_has_agree and b_has_agree):
+        return False
+    # Any nuance/disagreement marker -> keep debating.
+    if a_has_contrast or b_has_contrast:
+        return False
+
+    try:
+        from src.rag.llm_client import call_llm
+        prompt = (
+            "You are classifying debate alignment.\n"
+            f"Topic: {topic}\n\n"
+            f"{a_name}: {a_text}\n\n"
+            f"{b_name}: {b_text}\n\n"
+            "Do these two responses explicitly and fully agree on the core position with no substantive nuance or disagreement?\n"
+            "Answer with exactly one token: YES or NO."
+        )
+        out = (call_llm(prompt, topic, context="", temperature=0.0, max_tokens=3, stream=False) or "").strip().upper()
+        return out.startswith("YES")
+    except Exception:
+        # Conservative fallback: do not force early stop if judge fails.
+        return False
+
+
+def _generate_debate_conclusion(topic: str, persona_key: str, history: list) -> str:
+    """Generate a short concluding line when both sides mostly agree."""
+    try:
+        from src.rag.prompts import get_persona_template
+        from src.rag.llm_client import call_llm
+        persona_prompt = get_persona_template(persona_key)
+        history_block = _format_debate_history(history, max_items=4)
+        user_prompt = (
+            "You are closing a debate because both speakers largely agree.\n"
+            f"Topic: {topic}\n"
+            f"Recent points:\n{history_block}\n\n"
+            "Give one concise concluding spoken line (max 22 words), "
+            "summarizing the shared ground and ending the debate."
+        )
+        line = call_llm(persona_prompt, user_prompt, context="", temperature=0.4, max_tokens=40, stream=False)
+        line = _clean_one_liner(line)
+        if line:
+            return line
+    except Exception:
+        pass
+    return "It seems we broadly agree, so let us close the debate here."
 
 
 def extract_debate_topic(text: str) -> str:
@@ -1626,10 +1977,31 @@ def extract_debate_topic(text: str) -> str:
                 break
         return s.strip(" .:,-?!;") or ""
 
+    # Direct patterns first for common spoken phrasing:
+    # "can you debate on X", "could you debate about X", etc.
+    direct_patterns = [
+        r"\bcan you debate (?:on|about)\s+(.+)$",
+        r"\bcould you debate (?:on|about)\s+(.+)$",
+        r"\bcan we debate (?:on|about)\s+(.+)$",
+        r"\bcould we debate (?:on|about)\s+(.+)$",
+        r"\blet(?:'s| us)? debate (?:on|about)\s+(.+)$",
+        r"\bdebate (?:on|about)\s+(.+)$",
+    ]
+    for pat in direct_patterns:
+        m = re.search(pat, stripped)
+        if m:
+            topic = normalize_topic(m.group(1))
+            if topic:
+                return topic
+
     # Phrases that must appear (anywhere) to consider it a debate request
     debate_markers = [
         "debate on",
         "debate about",
+        "can you debate on",
+        "can you debate about",
+        "could you debate on",
+        "could you debate about",
         "have a debate on",
         "have a debate about",
         "let's debate",
@@ -1703,9 +2075,70 @@ def extract_debate_topic(text: str) -> str:
     return ""
 
 
+def _debate_word_bag(text: str) -> set:
+    import re
+    return set(re.findall(r"[a-zA-Z]+", (text or "").lower()))
+
+
+def _debate_jaccard_words(a: str, b: str) -> float:
+    wa, wb = _debate_word_bag(a), _debate_word_bag(b)
+    if not wa or not wb:
+        return 0.0
+    inter = len(wa & wb)
+    union = len(wa | wb)
+    return inter / union if union else 0.0
+
+
+def _debate_is_repetitive(new_text: str, history: list, persona_key: str) -> bool:
+    """
+    True if new_text largely echoes the same wording or the same claim as a prior
+    avatar turn (not user lines). Used to trigger one regeneration.
+    """
+    new_text = (new_text or "").strip()
+    if len(new_text) < 12:
+        return False
+    new_bag = _debate_word_bag(new_text)
+    if len(new_bag) < 4:
+        return False
+
+    avatar_turns = [
+        (h.get("persona_key"), (h.get("text") or "").strip())
+        for h in history
+        if h.get("persona_key") not in (None, "user") and (h.get("text") or "").strip()
+    ]
+    self_last = None
+    for pk, txt in reversed(avatar_turns):
+        if pk == persona_key:
+            self_last = txt
+            break
+
+    for pk, prev in avatar_turns:
+        j = _debate_jaccard_words(new_text, prev)
+        if pk == persona_key:
+            if j >= 0.52:
+                return True
+        else:
+            if j >= 0.62:
+                return True
+        if len(new_bag) >= 8 and len(prev) >= 20:
+            prev_bag = _debate_word_bag(prev)
+            if prev_bag:
+                overlap_ratio = len(new_bag & prev_bag) / len(new_bag)
+                if overlap_ratio >= 0.82:
+                    return True
+
+    if self_last and _debate_jaccard_words(new_text, self_last) >= 0.45:
+        n_norm = new_text.lower().translate(str.maketrans("", "", ".,;:!?\"'"))
+        s_norm = self_last.lower().translate(str.maketrans("", "", ".,;:!?\"'"))
+        if n_norm == s_norm or (len(n_norm) > 25 and n_norm in s_norm) or (len(s_norm) > 25 and s_norm in n_norm):
+            return True
+
+    return False
+
+
 def generate_debate_response(topic: str, persona_key: str, history: list) -> str:
     """Generate a debate response using persona sources plus debate history."""
-    from src.rag.prompts import get_persona_template
+    from src.rag.prompts import get_persona_template, get_debate_voice_addendum
     from src.rag.retriever import retrieve
     from src.rag.llm_client import call_llm
     
@@ -1714,22 +2147,62 @@ def generate_debate_response(topic: str, persona_key: str, history: list) -> str
     hits = retrieve(topic, persona_key=persona_key, k=3)
     context = "\n\n".join([h[0][:400] for h in hits])
     history_block = _format_debate_history(history)
-    
+    self_history_block, other_history_block = _format_persona_history(history, persona_key)
+
+    opponent_keys = {
+        h.get("persona_key")
+        for h in history
+        if h.get("persona_key") not in (None, "user", persona_key)
+    }
+    voice_addendum = get_debate_voice_addendum(persona_key, opponent_keys)
+
     debate_instructions = (
-        "You are in a live debate. Respond to the previous speaker's point, "
-        "state your own position clearly, and keep it concise (2-3 sentences). "
-        "Do not mention chunk numbers or internal metadata."
+        "Live debate — dialectical rules: "
+        "(1) Add something substantively new: no recycling your own lines, no parroting the opponent without argumentative pushback or qualification. "
+        "(2) Do not settle for restating convergence or divergence; prefer respectful friction—a pressure on their framework, a limit to yours, or a sharper distinction. "
+        "(3) If you affirm part of their point, immediately introduce tension (counterexample, worry, or scope condition). "
+        "(4) Two or three sentences; vivid, concrete where your persona allows. No chunk metadata.\n\n"
+        f"{voice_addendum}"
     )
-    
-    full_prompt = system_prompt
-    if context:
-        full_prompt += f"\n\nContext:\n{context}\n"
-    full_prompt += (
-        f"\nDebate topic: {topic}\n"
-        f"Debate history:\n{history_block}\n\n"
-        f"{debate_instructions}\n\nAnswer:"
-    )
-    return call_llm(full_prompt, topic, context="", temperature=0.5, max_tokens=220, stream=False)
+
+    def _build_full_prompt(instructions: str) -> str:
+        fp = system_prompt
+        if context:
+            fp += f"\n\nContext:\n{context}\n"
+        fp += (
+            f"\nDebate topic: {topic}\n"
+            f"Your previous points (do not repeat or paraphrase without adding substance):\n{self_history_block}\n\n"
+            f"Opponent previous points (respond to; do not copy):\n{other_history_block}\n\n"
+            f"Debate history:\n{history_block}\n\n"
+            f"{instructions}\n\nAnswer:"
+        )
+        return fp
+
+    full_prompt = _build_full_prompt(debate_instructions)
+    allow_structural_refs = _allow_structural_refs(topic)
+    answer = (call_llm(full_prompt, topic, context="", temperature=0.55, max_tokens=240, stream=False) or "").strip()
+    answer = _clean_tts_chunk(answer, allow_structural_refs=allow_structural_refs)
+
+    if history and answer and _debate_is_repetitive(answer, history, persona_key):
+        retry_note = (
+            " CRITICAL: Your last draft repeated an earlier line in this debate or restated the same idea. "
+            "Produce a different reply: a new reason, counterexample, distinction, tension, or concession that opens a further angle. "
+            "Forbidden: recycling sentences from 'Your previous points' or mirroring the opponent without argumentative addition."
+        )
+        answer = (
+            call_llm(
+                _build_full_prompt(debate_instructions + retry_note),
+                topic,
+                context="",
+                temperature=0.72,
+                max_tokens=260,
+                stream=False,
+            )
+            or ""
+        ).strip()
+        answer = _clean_tts_chunk(answer, allow_structural_refs=allow_structural_refs)
+
+    return answer
 
 
 def run_debate(topic: str, persona_keys: list, avatar_windows: list = None, rounds: int = 2):
@@ -1738,6 +2211,10 @@ def run_debate(topic: str, persona_keys: list, avatar_windows: list = None, roun
     persona_keys = [p for p in persona_keys if p in PERSONAS]
     if not persona_keys:
         return
+
+    _debate_log_session_start(topic, persona_keys)
+    exit_reason = "completed"
+
     def _set_thinking_for_others(current_key: str, enabled: bool):
         if not avatar_windows:
             return
@@ -1750,55 +2227,144 @@ def run_debate(topic: str, persona_keys: list, avatar_windows: list = None, roun
                         av["window"].stop_thinking()
                 except Exception:
                     pass
-    # Debate mode: after each avatar stops speaking, go to thinking (not idle) for smooth transition
-    if avatar_windows:
-        for av in avatar_windows:
-            try:
-                av["window"]._transition_to_thinking_after_speak = True
-            except Exception:
-                pass
-        # Put all avatars in thinking so "others" are visible before first speaker
-        for av in avatar_windows:
-            try:
-                av["window"].start_thinking()
-            except Exception:
-                pass
-        time.sleep(0.2)  # Let main thread process start_thinking before we continue
-    for _ in range(rounds):
-        for persona_key in persona_keys:
-            persona_name = PERSONAS[persona_key]["name"]
-            print(f"🎙️ {persona_name} debating...")
-            response = generate_debate_response(topic, persona_key, history)
-            if response:
-                history.append({"persona_key": persona_key, "persona_name": persona_name, "text": response})
-            # Speak via target avatar if available
-            if avatar_windows:
-                target = None
-                for av in avatar_windows:
-                    if av["persona_key"] == persona_key:
-                        target = av
-                        break
-                if target:
-                    _set_thinking_for_others(persona_key, True)
-                    time.sleep(0.15)  # Let main thread show thinking on others before speaker starts
-                    # Ensure current speaker is not in thinking state
-                    try:
-                        target["window"].stop_thinking()
-                    except Exception:
-                        pass
-                    speak_direct(response, avatar_window=target["window"], persona_key=persona_key)
+
+    try:
+        # Debate mode: after each avatar stops speaking, go to thinking (not idle) for smooth transition
+        if avatar_windows:
+            for av in avatar_windows:
+                try:
+                    av["window"]._transition_to_thinking_after_speak = True
+                except Exception:
+                    pass
+            # Put all avatars in thinking so "others" are visible before first speaker
+            for av in avatar_windows:
+                try:
+                    av["window"].start_thinking()
+                except Exception:
+                    pass
+            time.sleep(0.2)  # Let main thread process start_thinking before we continue
+        debate_ended = False
+        target = None
+        for round_idx in range(rounds):
+            round_start = len(history)
+            for persona_key in persona_keys:
+                persona_name = PERSONAS[persona_key]["name"]
+                print(f"🎙️ {persona_name} debating...")
+                response = generate_debate_response(topic, persona_key, history)
+                allow_structural_refs = _allow_structural_refs(topic)
+                response = _clean_tts_chunk(response or "", allow_structural_refs=allow_structural_refs)
+                if response:
+                    history.append({"persona_key": persona_key, "persona_name": persona_name, "text": response})
+                    _debate_log_turn(persona_name, response)
+                # Speak via target avatar if available
+                interrupted = False
+                if avatar_windows:
+                    target = None
+                    for av in avatar_windows:
+                        if av["persona_key"] == persona_key:
+                            target = av
+                            break
+                    if target:
+                        _set_thinking_for_others(persona_key, True)
+                        time.sleep(0.15)  # Let main thread show thinking on others before speaker starts
+                        # Ensure current speaker is not in thinking state
+                        try:
+                            target["window"].stop_thinking()
+                        except Exception:
+                            pass
+                        interrupted = speak_direct(response, avatar_window=target["window"], persona_key=persona_key)
+                    else:
+                        interrupted = speak_direct(response, persona_key=persona_key)
                 else:
-                    speak_direct(response, persona_key=persona_key)
-            else:
-                speak_direct(response, persona_key=persona_key)
-    # Debate finished: clear flag and stop all thinking animations
-    if avatar_windows:
-        for av in avatar_windows:
-            try:
-                av["window"]._transition_to_thinking_after_speak = False
-                av["window"].stop_thinking()
-            except Exception:
-                pass
+                    interrupted = speak_direct(response, persona_key=persona_key)
+
+                # Interruption policy:
+                # Ask for interjection. "No" => resume debate. Any input => include in history.
+                if interrupted:
+                    interjection = _capture_interruption_followup(
+                        persona_key=persona_key,
+                        avatar_window=target["window"] if (avatar_windows and target) else None,
+                        avatar_windows=avatar_windows,
+                    )
+                    if interjection not in (None, ""):
+                        interjection_lower = interjection.lower().strip()
+                        if is_end_debate_phrase(interjection_lower):
+                            _debate_log_turn(
+                                "User",
+                                f"[ended debate] {interjection.strip()}",
+                            )
+                            speak_direct(
+                                "Understood. I will end the debate here.",
+                                avatar_window=target["window"] if (avatar_windows and target) else None,
+                                persona_key=persona_key,
+                            )
+                            debate_ended = True
+                            exit_reason = "user_ended_early"
+                            break
+                        if is_goodbye_phrase(interjection_lower):
+                            import random
+                            farewell = random.choice(FAREWELL_PHRASES)
+                            _debate_log_turn(
+                                "User",
+                                f"[goodbye] {interjection.strip()}",
+                            )
+                            _debate_log_turn(persona_name, farewell)
+                            if avatar_windows and target:
+                                speak_direct(farewell, avatar_window=target["window"], persona_key=persona_key)
+                            else:
+                                speak_direct(farewell, persona_key=persona_key)
+                            debate_ended = True
+                            exit_reason = "user_ended_early"
+                            break
+                        history.append({"persona_key": "user", "persona_name": "User", "text": interjection})
+                        _debate_log_turn("User", interjection)
+
+            if debate_ended:
+                break
+
+            # If in first round both sides largely agree, stop early with a closing line from last speaker.
+            if round_idx == 0 and len(persona_keys) >= 2:
+                first_round = history[round_start:]
+                if len(first_round) >= 2:
+                    a = first_round[-2]
+                    b = first_round[-1]
+                    if _responses_mean_agreement(topic, a.get("persona_name", "A"), a.get("text", ""), b.get("persona_name", "B"), b.get("text", "")):
+                        closing_key = b.get("persona_key")
+                        closing_name = b.get("persona_name", "Speaker")
+                        closing = _generate_debate_conclusion(topic, closing_key, history)
+                        print(f"🧾 {closing_name} concluding debate (shared position detected)...")
+                        _debate_log_turn(closing_name, closing)
+                        exit_reason = "agreement_conclusion"
+                        if avatar_windows:
+                            target = None
+                            for av in avatar_windows:
+                                if av.get("persona_key") == closing_key:
+                                    target = av
+                                    break
+                            if target:
+                                _set_thinking_for_others(closing_key, True)
+                                try:
+                                    target["window"].stop_thinking()
+                                except Exception:
+                                    pass
+                                speak_direct(closing, avatar_window=target["window"], persona_key=closing_key)
+                            else:
+                                speak_direct(closing, persona_key=closing_key)
+                        else:
+                            speak_direct(closing, persona_key=closing_key)
+                        break
+        if debate_ended:
+            return
+        # Debate finished: clear flag and stop all thinking animations
+        if avatar_windows:
+            for av in avatar_windows:
+                try:
+                    av["window"]._transition_to_thinking_after_speak = False
+                    av["window"].stop_thinking()
+                except Exception:
+                    pass
+    finally:
+        _debate_log_session_end(exit_reason)
 
 
 
@@ -1836,28 +2402,9 @@ def voice_loop():
                 persona_name = PERSONAS[persona]['name']
                 print(f"✅ Switched to {persona_name}\n")
             
-            # Check if question is empty or only contains wake word (natural acknowledgment needed)
+            # Check if question is empty or only wake/greeting words (natural acknowledgment needed)
             question_lower = question.lower().strip() if question else ""
-            
-            # Wake words that might be in the question
-            wake_word_map = {
-                "tocqueville": ["hey alexis", "hey tocqueville", "alexis"],
-                "weber": ["hey weber", "hey max", "weber"],
-                "kant": ["hey immanuel", "hey kant", "immanuel"],
-            }
-            wake_words = wake_word_map.get(persona.lower(), ["hey alexis"])
-            
-            # Check if question is empty or only contains wake word
-            is_only_wake_word = False
-            if not question or len(question.strip()) == 0:
-                is_only_wake_word = True
-            else:
-                # Check if question only contains wake word (with possible punctuation)
-                question_clean = question_lower.strip(".,!?;: ")
-                for wake_word in wake_words:
-                    if question_clean == wake_word.lower() or question_clean == "":
-                        is_only_wake_word = True
-                        break
+            is_only_wake_word = is_wake_or_greeting_only(question_lower, persona)
             
             if is_only_wake_word:
                 # Casual acknowledgment when only wake word is detected
@@ -1891,6 +2438,13 @@ def voice_loop():
                             continue
                         
                         question_lower = question.lower().strip()
+
+                        # Greeting-only in active mode: keep it short, do not trigger full answer.
+                        if is_wake_or_greeting_only(question_lower, persona):
+                            short_ack = "Yes?"
+                            print(f"💬 {persona_name}: {short_ack}")
+                            speak_direct(short_ack, persona_key=persona)
+                            continue
                         
                         # Check for goodbye phrases to exit active mode
                         if is_goodbye_phrase(question_lower):
@@ -1915,7 +2469,23 @@ def voice_loop():
                         
                         # Process the question
                         print(f"🎯 {persona_name} responding...")
-                        respond_humanlike(question, persona)
+                        interrupted = respond_humanlike(question, persona)
+                        if interrupted:
+                            interjection = _capture_interruption_followup(persona_key=persona)
+                            if interjection not in (None, ""):
+                                interjection_lower = interjection.lower().strip()
+                                if is_goodbye_phrase(interjection_lower):
+                                    import random
+                                    farewell = random.choice(FAREWELL_PHRASES)
+                                    print(f"👋 {persona_name}: {farewell}")
+                                    speak_direct(farewell, persona_key=persona)
+                                    break
+                                topic = extract_debate_topic(interjection)
+                                if topic:
+                                    start_debate_humanlike(topic, persona, list(PERSONAS.keys()))
+                                    continue
+                                print(f"🎯 {persona_name} responding to your interjection...")
+                                respond_humanlike(interjection, persona)
                         
                         # Small pause before next listening cycle
                         time.sleep(0.5)
@@ -1956,7 +2526,23 @@ def voice_loop():
                 continue
             
             # Get answer and speak it directly (live conversation)
-            respond_humanlike(question, persona)
+            interrupted = respond_humanlike(question, persona)
+            if interrupted:
+                interjection = _capture_interruption_followup(persona_key=persona)
+                if interjection not in (None, ""):
+                    interjection_lower = interjection.lower().strip()
+                    if is_goodbye_phrase(interjection_lower):
+                        import random
+                        farewell = random.choice(FAREWELL_PHRASES)
+                        print(f"👋 {farewell}")
+                        speak_direct(farewell, persona_key=persona)
+                        continue
+                    topic = extract_debate_topic(interjection)
+                    if topic:
+                        start_debate_humanlike(topic, persona, list(PERSONAS.keys()))
+                        continue
+                    print(f"🎯 {persona_name} responding to your interjection...")
+                    respond_humanlike(interjection, persona)
             
             # After responding, enter active conversation mode
             print(f"✅ {persona_name} is now active. Keep talking! (Say 'okay thanks' or 'okay bye' to exit)\n")
@@ -1972,6 +2558,13 @@ def voice_loop():
                         continue
                     
                     question_lower = question.lower().strip()
+
+                    # Greeting-only in active mode: keep it short, do not trigger full answer.
+                    if is_wake_or_greeting_only(question_lower, persona):
+                        short_ack = "Yes?"
+                        print(f"💬 {persona_name}: {short_ack}")
+                        speak_direct(short_ack, persona_key=persona)
+                        continue
                     
                     # Check for goodbye phrases to exit active mode
                     if is_goodbye_phrase(question_lower):
@@ -1990,7 +2583,23 @@ def voice_loop():
                     
                     # Process the question
                     print(f"🎯 {persona_name} responding...")
-                    respond_humanlike(question, persona)
+                    interrupted = respond_humanlike(question, persona)
+                    if interrupted:
+                        interjection = _capture_interruption_followup(persona_key=persona)
+                        if interjection not in (None, ""):
+                            interjection_lower = interjection.lower().strip()
+                            if is_goodbye_phrase(interjection_lower):
+                                import random
+                                farewell = random.choice(FAREWELL_PHRASES)
+                                print(f"👋 {persona_name}: {farewell}")
+                                speak_direct(farewell, persona_key=persona)
+                                break
+                            topic = extract_debate_topic(interjection)
+                            if topic:
+                                start_debate_humanlike(topic, persona, list(PERSONAS.keys()))
+                                continue
+                            print(f"🎯 {persona_name} responding to your interjection...")
+                            respond_humanlike(interjection, persona)
                     
                     # Small pause before next listening cycle
                     time.sleep(0.5)
@@ -2076,28 +2685,9 @@ def multi_avatar_voice_loop(avatar_windows):
                 print(f"⚠️  Avatar for {detected_persona} not found. Try again.\n")
                 continue
             
-            # Check if question is empty or only contains wake word (natural acknowledgment needed)
+            # Check if question is empty or only wake/greeting words (natural acknowledgment needed)
             question_lower = question.lower().strip() if question else ""
-            
-            # Wake words that might be in the question
-            wake_word_map = {
-                "tocqueville": ["hey alexis", "hey tocqueville", "alexis"],
-                "weber": ["hey weber", "hey max", "weber"],
-                "kant": ["hey immanuel", "hey kant", "immanuel"],
-            }
-            wake_words = wake_word_map.get(detected_persona.lower(), ["hey alexis"])
-            
-            # Check if question is empty or only contains wake word
-            is_only_wake_word = False
-            if not question or len(question.strip()) == 0:
-                is_only_wake_word = True
-            else:
-                # Check if question only contains wake word (with possible punctuation)
-                question_clean = question_lower.strip(".,!?;: ")
-                for wake_word in wake_words:
-                    if question_clean == wake_word.lower() or question_clean == "":
-                        is_only_wake_word = True
-                        break
+            is_only_wake_word = is_wake_or_greeting_only(question_lower, detected_persona)
             
             if is_only_wake_word:
                 # Casual acknowledgment when only wake word is detected
@@ -2135,6 +2725,13 @@ def multi_avatar_voice_loop(avatar_windows):
                             continue
                         
                         question_lower = question.lower().strip()
+
+                        # Greeting-only in active mode: keep it short, do not trigger full answer.
+                        if is_wake_or_greeting_only(question_lower, detected_persona):
+                            short_ack = "Yes?"
+                            print(f"💬 {persona_name}: {short_ack}")
+                            speak_direct(short_ack, avatar_window=target_avatar['window'], persona_key=detected_persona)
+                            continue
                         
                         # Check for goodbye phrases to exit active mode
                         if is_goodbye_phrase(question_lower):
@@ -2161,7 +2758,34 @@ def multi_avatar_voice_loop(avatar_windows):
                         persona_name = PERSONAS[detected_persona]['name']
                         print(f"🎯 {persona_name} responding...")
                         
-                        respond_humanlike(question, detected_persona, avatar_window=target_avatar['window'])
+                        interrupted = respond_humanlike(question, detected_persona, avatar_window=target_avatar['window'])
+                        if interrupted:
+                            interjection = _capture_interruption_followup(
+                                persona_key=detected_persona,
+                                avatar_window=target_avatar['window'],
+                                avatar_windows=avatar_windows,
+                            )
+                            if interjection not in (None, ""):
+                                interjection_lower = interjection.lower().strip()
+                                if is_goodbye_phrase(interjection_lower):
+                                    import random
+                                    farewell = random.choice(FAREWELL_PHRASES)
+                                    print(f"👋 {persona_name}: {farewell}")
+                                    speak_direct(farewell, avatar_window=target_avatar['window'], persona_key=detected_persona)
+                                    break
+                                topic = extract_debate_topic(interjection)
+                                if topic:
+                                    persona_keys = [av["persona_key"] for av in avatar_windows]
+                                    start_debate_humanlike(
+                                        topic,
+                                        detected_persona,
+                                        persona_keys,
+                                        avatar_window=target_avatar['window'],
+                                        avatar_windows=avatar_windows,
+                                    )
+                                    continue
+                                print(f"🎯 {persona_name} responding to your interjection...")
+                                respond_humanlike(interjection, detected_persona, avatar_window=target_avatar['window'])
                         
                         # Small pause before next listening cycle
                         time.sleep(0.5)
@@ -2197,7 +2821,34 @@ def multi_avatar_voice_loop(avatar_windows):
             persona_name = PERSONAS[detected_persona]['name']
             print(f"🎯 Routing to {persona_name}")
             
-            respond_humanlike(question, detected_persona, avatar_window=target_avatar['window'])
+            interrupted = respond_humanlike(question, detected_persona, avatar_window=target_avatar['window'])
+            if interrupted:
+                interjection = _capture_interruption_followup(
+                    persona_key=detected_persona,
+                    avatar_window=target_avatar['window'],
+                    avatar_windows=avatar_windows,
+                )
+                if interjection not in (None, ""):
+                    interjection_lower = interjection.lower().strip()
+                    if is_goodbye_phrase(interjection_lower):
+                        import random
+                        farewell = random.choice(FAREWELL_PHRASES)
+                        print(f"👋 {farewell}")
+                        speak_direct(farewell, avatar_window=target_avatar['window'], persona_key=detected_persona)
+                        continue
+                    topic = extract_debate_topic(interjection)
+                    if topic:
+                        persona_keys = [av["persona_key"] for av in avatar_windows]
+                        start_debate_humanlike(
+                            topic,
+                            detected_persona,
+                            persona_keys,
+                            avatar_window=target_avatar['window'],
+                            avatar_windows=avatar_windows,
+                        )
+                    else:
+                        print(f"🎯 {persona_name} responding to your interjection...")
+                        respond_humanlike(interjection, detected_persona, avatar_window=target_avatar['window'])
             
             # After responding, enter active conversation mode
             print(f"✅ {persona_name} is now active. Keep talking! (Say 'okay thanks' or 'okay bye' to exit)\n")
@@ -2217,6 +2868,13 @@ def multi_avatar_voice_loop(avatar_windows):
                         continue
                     
                     question_lower = question.lower().strip()
+
+                    # Greeting-only in active mode: keep it short, do not trigger full answer.
+                    if is_wake_or_greeting_only(question_lower, detected_persona):
+                        short_ack = "Yes?"
+                        print(f"💬 {persona_name}: {short_ack}")
+                        speak_direct(short_ack, avatar_window=target_avatar['window'], persona_key=detected_persona)
+                        continue
                     
                     # Check for goodbye phrases to exit active mode
                     if is_goodbye_phrase(question_lower):
@@ -2228,7 +2886,34 @@ def multi_avatar_voice_loop(avatar_windows):
 
                     # Process the question
                     print(f"🎯 {persona_name} responding...")
-                    respond_humanlike(question, detected_persona, avatar_window=target_avatar['window'])
+                    interrupted = respond_humanlike(question, detected_persona, avatar_window=target_avatar['window'])
+                    if interrupted:
+                        interjection = _capture_interruption_followup(
+                            persona_key=detected_persona,
+                            avatar_window=target_avatar['window'],
+                            avatar_windows=avatar_windows,
+                        )
+                        if interjection not in (None, ""):
+                            interjection_lower = interjection.lower().strip()
+                            if is_goodbye_phrase(interjection_lower):
+                                import random
+                                farewell = random.choice(FAREWELL_PHRASES)
+                                print(f"👋 {persona_name}: {farewell}")
+                                speak_direct(farewell, avatar_window=target_avatar['window'], persona_key=detected_persona)
+                                break
+                            topic = extract_debate_topic(interjection)
+                            if topic:
+                                persona_keys = [av["persona_key"] for av in avatar_windows]
+                                start_debate_humanlike(
+                                    topic,
+                                    detected_persona,
+                                    persona_keys,
+                                    avatar_window=target_avatar['window'],
+                                    avatar_windows=avatar_windows,
+                                )
+                                continue
+                            print(f"🎯 {persona_name} responding to your interjection...")
+                            respond_humanlike(interjection, detected_persona, avatar_window=target_avatar['window'])
                     
                     # Small pause before next listening cycle
                     time.sleep(0.5)

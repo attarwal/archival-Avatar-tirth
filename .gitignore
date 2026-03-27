@@ -166,6 +166,7 @@ $RECYCLE.BIN/
 
 # Project specific
 server.log
+.meet_browser_profile/
 
 # Local nested repos / environments / generated artifacts
 film/
