@@ -5,15 +5,14 @@ Opens a Chrome window, navigates to the meeting, and guides through guest join.
 Avatar video is sent via a virtual camera (pyvirtualcam) so Meet shows it
 without OBS. Audio: use BlackHole (or default mic) and select it in Meet.
 
-Automation: installs Playwright/Chromium if missing; uses a persistent browser
-profile so camera/mic choices are remembered after the first time.
+Automation uses a persistent browser profile so camera/mic choices are
+remembered after the first time.
 """
 
 from __future__ import annotations
 
 import sys
 import time
-import subprocess
 import threading
 from pathlib import Path
 from typing import Optional, Callable, Any
@@ -22,7 +21,7 @@ project_root = Path(__file__).resolve().parent.parent.parent
 if str(project_root) not in sys.path:
     sys.path.insert(0, str(project_root))
 
-# Playwright is optional; we may auto-install below
+# Playwright is an optional meeting dependency.
 PLAYWRIGHT_AVAILABLE = False
 Browser = None
 BrowserContext = None
@@ -39,33 +38,6 @@ def _ensure_playwright():
         return False
 
 _ensure_playwright()
-
-
-def _auto_install_playwright() -> bool:
-    """Install playwright and chromium if missing. Returns True if ready to use."""
-    import subprocess
-    try:
-        subprocess.run(
-            [sys.executable, "-m", "pip", "install", "playwright", "-q"],
-            check=True,
-            capture_output=True,
-        )
-    except subprocess.CalledProcessError:
-        print("Failed to install playwright. Run: pip install playwright")
-        return False
-    _ensure_playwright()
-    if not PLAYWRIGHT_AVAILABLE:
-        return False
-    try:
-        subprocess.run(
-            [sys.executable, "-m", "playwright", "install", "chromium"],
-            check=True,
-            capture_output=False,
-        )
-        return True
-    except (subprocess.CalledProcessError, FileNotFoundError):
-        print("Run manually: playwright install chromium")
-        return False
 
 
 MEET_BASE = "https://meet.google.com"
@@ -91,16 +63,13 @@ def join_google_meet_in_browser(
         display_name: Name shown in the meeting.
         headless: If True, run browser in background (not recommended for Meet).
         timeout_ms: Navigation/timeout in milliseconds.
-        auto_install: If True, install Playwright/Chromium when missing.
+        auto_install: Retained for compatibility; dependencies are never installed at runtime.
     """
-    if not PLAYWRIGHT_AVAILABLE and auto_install:
-        print("Playwright not found. Installing (one-time)...")
-        if _auto_install_playwright():
-            print("Playwright ready.")
-        else:
-            return None
     if not PLAYWRIGHT_AVAILABLE:
-        print("Install Playwright: pip install playwright && playwright install chromium")
+        print(
+            "Playwright is not installed. Run the project setup script, then run "
+            "python -m playwright install chromium."
+        )
         return None
 
     url = f"{MEET_BASE}/{meeting_code}"

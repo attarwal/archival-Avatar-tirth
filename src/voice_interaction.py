@@ -1,7 +1,6 @@
 """Voice-activated interaction with the avatar - listens and responds with audio."""
 
 import requests
-import subprocess
 import sys
 import os
 import time
@@ -44,11 +43,11 @@ def record_audio(duration: float = 5.0) -> str:
     try:
         import sounddevice as sd
         import soundfile as sf
-    except ImportError:
-        print("Installing sounddevice and soundfile...")
-        subprocess.check_call([sys.executable, "-m", "pip", "install", "sounddevice", "soundfile", "-q"])
-        import sounddevice as sd
-        import soundfile as sf
+    except ImportError as exc:
+        raise RuntimeError(
+            "Voice recording requires sounddevice and soundfile. "
+            "Run the project setup script to install desktop dependencies."
+        ) from exc
     
     sample_rate = 16000  # Whisper uses 16kHz
     
@@ -127,10 +126,11 @@ def record_audio_continuous(silence_duration: float = 0.85, chunk_duration: floa
     """
     try:
         import sounddevice as sd
-    except ImportError:
-        print("Installing sounddevice...")
-        subprocess.check_call([sys.executable, "-m", "pip", "install", "sounddevice", "-q"])
-        import sounddevice as sd
+    except ImportError as exc:
+        raise RuntimeError(
+            "Continuous recording requires sounddevice. "
+            "Run the project setup script to install desktop dependencies."
+        ) from exc
     
     # Initialize Silero VAD if enabled
     vad_model = None
@@ -525,11 +525,11 @@ def detect_wake_word(active_persona_keys: list = None, max_wait_time: float = 30
     try:
         import sounddevice as sd
         import soundfile as sf
-    except ImportError:
-        print("Installing sounddevice and soundfile...")
-        subprocess.check_call([sys.executable, "-m", "pip", "install", "sounddevice", "soundfile", "-q"])
-        import sounddevice as sd
-        import soundfile as sf
+    except ImportError as exc:
+        raise RuntimeError(
+            "Wake-word detection requires sounddevice and soundfile. "
+            "Run the project setup script to install desktop dependencies."
+        ) from exc
     
     sample_rate = 16000
     # Faster chunking but with minimum commit window handled below
@@ -554,10 +554,11 @@ def detect_wake_word(active_persona_keys: list = None, max_wait_time: float = 30
     if not hasattr(detect_wake_word, '_model'):
         try:
             from faster_whisper import WhisperModel
-        except ImportError:
-            print("Installing faster-whisper...")
-            subprocess.check_call([sys.executable, "-m", "pip", "install", "faster-whisper", "-q"])
-            from faster_whisper import WhisperModel
+        except ImportError as exc:
+            raise RuntimeError(
+                "Wake-word detection requires faster-whisper. "
+                "Run the project setup script to install desktop dependencies."
+            ) from exc
         
         print("📥 Loading faster-whisper model for wake word detection...")
         # Use base model for better accuracy (still fast enough for wake words)
@@ -1008,10 +1009,11 @@ def transcribe_audio(audio_data: np.ndarray, sample_rate: int = 16000) -> str:
     """
     try:
         from faster_whisper import WhisperModel
-    except ImportError:
-        print("Installing faster-whisper...")
-        subprocess.check_call([sys.executable, "-m", "pip", "install", "faster-whisper", "-q"])
-        from faster_whisper import WhisperModel
+    except ImportError as exc:
+        raise RuntimeError(
+            "Transcription requires faster-whisper. "
+            "Run the project setup script to install desktop dependencies."
+        ) from exc
     
     print("🔄 Transcribing...")
     sys.stdout.flush()
@@ -2933,11 +2935,13 @@ def multi_avatar_voice_loop(avatar_windows):
 
 
 def check_ollama_running() -> bool:
-    """Check if Ollama is running."""
+    """Check Ollama only when it is the selected LLM provider."""
+    if settings.llm_provider.lower() != "ollama":
+        return True
     try:
-        response = requests.get("http://localhost:11434/api/tags", timeout=2)
+        response = requests.get(f"{settings.ollama_base_url.rstrip('/')}/api/tags", timeout=2)
         return response.status_code == 200
-    except:
+    except requests.RequestException:
         return False
 
 

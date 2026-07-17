@@ -84,6 +84,7 @@ vectordb/
 .env
 .env.local
 .env.*.local
+.!env.example
 
 # Logs
 *.log
@@ -182,3 +183,4 @@ avatar/frames/*/talking_interp/
 avatar/frames/*/thinking_interp/
 avatar/frames/*/talking/interpolated_frames/
 
+thesis_revised.pdf

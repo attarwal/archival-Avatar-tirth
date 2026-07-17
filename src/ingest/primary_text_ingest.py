@@ -1,16 +1,14 @@
-"""Ingest and process primary texts for Tocqueville and Weber."""
+"""Deterministically preprocess the primary-text corpus."""
 
 import pathlib
 import re
+
+from src.ingest.corpus import PRIMARY_TEXT_MANIFEST, REPOSITORY_ROOT, CorpusSource
 from src.utils.text import clean_wiki_text
 from src.utils.io import read_text_file, write_text_file, ensure_directory
 
 
-# Directory structure
-TOCQUEVILLE_DIR = pathlib.Path("data/raw/tocqueville")
-WEBER_DIR = pathlib.Path("data/raw/weber")
-OUT_DIR = pathlib.Path("data/processed")
-ensure_directory(OUT_DIR)
+OUT_DIR = REPOSITORY_ROOT / "data/processed"
 
 
 def strip_gutenberg_header_footer(text: str) -> str:
@@ -74,6 +72,16 @@ def extract_page_numbers(text: str) -> list[tuple[int, str]]:
     return pages
 
 
+def preprocess_text(raw_text: str) -> str:
+    """Apply the canonical, deterministic primary-text cleanup."""
+
+    cleaned_text = strip_gutenberg_header_footer(raw_text)
+    cleaned_text = clean_wiki_text(cleaned_text)
+    # Citation removal can expose adjacent spaces; normalize once more so the
+    # byte output is stable regardless of source line wrapping.
+    return " ".join(cleaned_text.split())
+
+
 def process_primary_text(
     source_file: pathlib.Path,
     output_file: pathlib.Path,
@@ -92,11 +100,7 @@ def process_primary_text(
     # Read raw text
     raw_text = read_text_file(source_file)
     
-    # Strip Gutenberg headers/footers if present
-    cleaned_text = strip_gutenberg_header_footer(raw_text)
-    
-    # Clean text (normalize whitespace, remove citation markers)
-    cleaned_text = clean_wiki_text(cleaned_text)
+    cleaned_text = preprocess_text(raw_text)
     
     # Save processed text
     write_text_file(output_file, cleaned_text)
@@ -105,23 +109,28 @@ def process_primary_text(
     print(f"  ✓ Saved to {output_file}")
 
 
-def main():
-    """Process all primary texts for Tocqueville and Weber."""
-    
-    # Process Tocqueville texts
-    if TOCQUEVILLE_DIR.exists():
-        for txt_file in TOCQUEVILLE_DIR.glob("*.txt"):
-            output_name = f"tocqueville_{txt_file.stem}.txt"
-            output_path = OUT_DIR / output_name
-            process_primary_text(txt_file, output_path, "Tocqueville")
-    
-    # Process Weber texts
-    if WEBER_DIR.exists():
-        for txt_file in WEBER_DIR.glob("*.txt"):
-            output_name = f"weber_{txt_file.stem}.txt"
-            output_path = OUT_DIR / output_name
-            process_primary_text(txt_file, output_path, "Weber")
-    
+def preprocess_manifest(
+    manifest: tuple[CorpusSource, ...] = PRIMARY_TEXT_MANIFEST,
+    root: pathlib.Path = REPOSITORY_ROOT,
+) -> list[pathlib.Path]:
+    """Preprocess manifest entries in their declared order."""
+
+    ensure_directory(root / "data/processed")
+    outputs = []
+    for source in manifest:
+        raw_file = source.raw_file(root)
+        if not raw_file.is_file():
+            raise FileNotFoundError(f"Tracked corpus source is missing: {raw_file}")
+        output_file = source.processed_file(root)
+        process_primary_text(raw_file, output_file, source.author)
+        outputs.append(output_file)
+    return outputs
+
+
+def main() -> None:
+    """Process every explicitly tracked primary text."""
+
+    preprocess_manifest()
     print("\n✓ Primary text ingestion complete!")
 
 

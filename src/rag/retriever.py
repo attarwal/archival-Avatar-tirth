@@ -1,6 +1,7 @@
 from typing import List, Tuple, Optional
 import chromadb
 from src.config import settings
+from src.rag.embeddings import configured_embedding_model, embed_texts
 
 # Global client and collections cache for faster access
 _chroma_client: Optional[chromadb.PersistentClient] = None
@@ -48,8 +49,8 @@ def initialize_vector_db():
                 count = coll.count()
                 total_chunks += count
                 if count > 0:
-                    # Warm up with a test query
-                    coll.query(query_texts=["test"], n_results=1)
+                    # Warm up using the same model used for document embeddings.
+                    coll.query(query_embeddings=embed_texts(["test"]), n_results=1)
                     print(f"   ✓ {coll_name}: {count} chunks")
             except Exception as e:
                 print(f"   ⚠️  {coll_name}: {e}")
@@ -59,7 +60,9 @@ def initialize_vector_db():
             avatars_collection = get_collection(settings.coll_avatars)
             avatars_count = avatars_collection.count()
             if avatars_count > 0:
-                avatars_collection.query(query_texts=["test"], n_results=1)
+                avatars_collection.query(
+                    query_embeddings=embed_texts(["test"]), n_results=1
+                )
                 print(f"   ✓ {settings.coll_avatars} (legacy): {avatars_count} chunks")
                 total_chunks += avatars_count
         except Exception:
@@ -79,11 +82,8 @@ def initialize_vector_db():
         # Pre-load embedding model if using local embeddings
         if settings.embeddings_provider == "local":
             print("🔄 Pre-loading embedding model...")
-            from sentence_transformers import SentenceTransformer
-            model = SentenceTransformer(settings.sentence_transformer)
-            # Warm up the model with a test encoding
-            _ = model.encode(["warmup"], normalize_embeddings=True)
-            print(f"✅ Embedding model loaded: {settings.sentence_transformer}")
+            embed_texts(["warmup"])
+            print(f"✅ Embedding model loaded: {configured_embedding_model()}")
         
         print("✅ Vector DB ready for fast retrieval")
         return True
@@ -138,10 +138,25 @@ def retrieve(query: str, collection_name: str = None, persona_key: str = None, k
         # Fallback to avatars collection
         coll_name = settings.coll_avatars
     
-    coll = get_collection(coll_name)
-    res = coll.query(query_texts=[query], n_results=k, include=["documents", "metadatas", "distances"])
-    docs = res["documents"][0]
-    metas = res["metadatas"][0]
-    dists = res["distances"][0]
+    if not query or k <= 0:
+        return []
+
+    try:
+        coll = get_collection(coll_name)
+        count = coll.count()
+    except Exception as exc:
+        print(f"Vector collection '{coll_name}' is unavailable: {exc}")
+        return []
+    if count == 0:
+        return []
+
+    res = coll.query(
+        query_embeddings=embed_texts([query]),
+        n_results=min(k, count),
+        include=["documents", "metadatas", "distances"],
+    )
+    docs = (res.get("documents") or [[]])[0] or []
+    metas = (res.get("metadatas") or [[]])[0] or []
+    dists = (res.get("distances") or [[]])[0] or []
     return list(zip(docs, metas, dists))
 
