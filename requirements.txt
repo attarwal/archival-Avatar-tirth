@@ -8,16 +8,12 @@ python-dotenv>=1.0.0
 # Vector Database & Embeddings
 chromadb>=0.4.0
 sentence-transformers>=2.2.0
+torch>=2.0.0  # Required by sentence-transformers and faster-whisper
 
 # LLM Providers (local-first, cloud optional)
 ollama>=0.1.0  # Local LLM via Ollama (recommended, no API key needed)
 openai>=1.0.0  # Optional: For OpenAI embeddings and LLM
 anthropic>=0.7.0  # Optional: For Anthropic Claude
-
-# Hybrid Retrieval
-rank-bm25>=0.2.2  # BM25 sparse search
-transformers>=4.35.0  # For cross-encoder reranking
-torch>=2.0.0  # Required by transformers
 
 # ASR (Automatic Speech Recognition)
 faster-whisper>=1.0.0  # High-performance Whisper (CTranslate2) - 4x faster than openai-whisper
@@ -25,22 +21,34 @@ silero-vad>=4.0.0  # Voice Activity Detection for real-time speech detection
 
 # TTS (Text-to-Speech) - Local, high-quality neural TTS  
 piper-tts>=1.0.0  # Fast local neural TTS (replaces pyttsx3)
+pyttsx3>=2.90  # Offline fallback when Piper is unavailable
 # Note: If piper-tts fails, try: pip install piper
 # Note: Rhubarb Lip Sync is a separate binary - download from: https://github.com/DanielSWolf/rhubarb-lip-sync
 
 # Avatar Window (animated visual avatar)
 PyQt5>=5.15.0  # GUI for avatar animation window
 
+# Meeting Integration (optional - for Zoom/Google Meet/Teams)
+sounddevice>=0.4.6  # Audio I/O for virtual microphone
+soundfile>=0.12.1  # Audio file handling
+pyvirtualcam>=0.12.0  # Virtual camera (no-OBS mode)
+Pillow>=10.0.0  # Image processing for frame capture
+playwright>=1.40.0  # Browser automation for Google Meet (no-OBS join)
+
 # HTTP Requests
 requests>=2.31.0
 
+# Google Meet Media API (optional)
+google-auth>=2.27.0
+google-auth-oauthlib>=1.2.0
+
 # Utilities
 numpy>=1.24.0
-pathlib2>=2.3.7; python_version < '3.4'
 
 # Testing (optional, for development)
 pytest>=7.4.0
 pytest-asyncio>=0.21.0
 
-# Zoom SDK (when ready)
-# zoomus>=2.0.0  # Uncomment when implementing Zoom integration
+# Zoom note: the current meeting command opens/manual-guides the desktop client.
+# Native Zoom Meeting SDK media transport is not implemented and therefore has
+# no Python SDK dependency here.

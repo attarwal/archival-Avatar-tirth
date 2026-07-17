@@ -1,0 +1,149 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1140 1110" font-family="Helvetica, Arial, sans-serif">
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M0,0 L10,5 L0,10 z" fill="#444"/>
+    </marker>
+  </defs>
+
+  <rect width="1140" height="1110" fill="#ffffff"/>
+  <text x="570" y="32" text-anchor="middle" font-size="22" font-weight="bold" fill="#222">Zoom Avatar &#8212; System Architecture (request flow, top to bottom)</text>
+
+  <!-- Group backgrounds (main pipeline column) -->
+  <rect x="20" y="48" width="600" height="252" rx="10" fill="#e8f1ff" stroke="#4a78b3" stroke-width="2"/>
+  <text x="34" y="68" font-size="13" font-weight="bold" fill="#28457a">FRONTEND &#8212; Desktop Client (PyQt5)</text>
+
+  <rect x="20" y="308" width="600" height="512" rx="10" fill="#eafaf0" stroke="#4a9a4a" stroke-width="2"/>
+  <text x="34" y="328" font-size="13" font-weight="bold" fill="#2c6e2c">BACKEND &#8212; FastAPI Server (localhost:8000)</text>
+
+  <rect x="20" y="828" width="600" height="262" rx="10" fill="#e8f1ff" stroke="#4a78b3" stroke-width="2"/>
+  <text x="34" y="848" font-size="13" font-weight="bold" fill="#28457a">FRONTEND &#8212; Desktop Client (PyQt5)</text>
+
+  <!-- ===================== MAIN PIPELINE BOXES ===================== -->
+
+  <!-- B1 -->
+  <rect x="40" y="60" width="560" height="100" rx="8" fill="#ffffff" stroke="#4a78b3" stroke-width="1.5"/>
+  <text x="320" y="98" text-anchor="middle" font-size="15" font-weight="bold" fill="#1f1f1f">Microphone</text>
+  <text x="320" y="124" text-anchor="middle" font-size="12.5" fill="#444">VAD + ASR &#8212; silero-vad, faster-whisper</text>
+  <text x="320" y="144" text-anchor="middle" font-size="12.5" fill="#444">(speech &#8594; text)</text>
+
+  <!-- B2 -->
+  <rect x="40" y="190" width="560" height="100" rx="8" fill="#ffffff" stroke="#4a78b3" stroke-width="1.5"/>
+  <text x="320" y="218" text-anchor="middle" font-size="15" font-weight="bold" fill="#1f1f1f">voice_interaction.py</text>
+  <text x="320" y="244" text-anchor="middle" font-size="12.5" fill="#444">Wake-word detection (&#8220;Hey Alexis&#8221; / &#8220;Hey Kant&#8221;)</text>
+  <text x="320" y="264" text-anchor="middle" font-size="12.5" fill="#444">and mic-to-avatar orchestration loop</text>
+
+  <!-- B3 -->
+  <rect x="40" y="320" width="560" height="100" rx="8" fill="#ffffff" stroke="#4a9a4a" stroke-width="1.5"/>
+  <text x="320" y="350" text-anchor="middle" font-size="15" font-weight="bold" fill="#1f1f1f">main.py &#8212; FastAPI REST API</text>
+  <text x="320" y="376" text-anchor="middle" font-size="12.5" fill="#444">/ask &#183; /ask/speak &#183; /ask/video &#183; /personas</text>
+  <text x="320" y="396" text-anchor="middle" font-size="12.5" fill="#444">/audio/&#123;filename&#125;</text>
+
+  <!-- B4 -->
+  <rect x="40" y="450" width="560" height="100" rx="8" fill="#ffffff" stroke="#4a9a4a" stroke-width="1.5"/>
+  <text x="320" y="478" text-anchor="middle" font-size="15" font-weight="bold" fill="#1f1f1f">RAG Pipeline</text>
+  <text x="320" y="504" text-anchor="middle" font-size="12.5" fill="#444">retriever.py + answerer.py + prompts.py</text>
+  <text x="320" y="524" text-anchor="middle" font-size="12.5" fill="#444">(per-persona prompts &amp; citations)</text>
+
+  <!-- B5 -->
+  <rect x="40" y="580" width="560" height="100" rx="8" fill="#ffffff" stroke="#4a9a4a" stroke-width="1.5"/>
+  <text x="320" y="618" text-anchor="middle" font-size="15" font-weight="bold" fill="#1f1f1f">llm_client.py</text>
+  <text x="320" y="644" text-anchor="middle" font-size="12.5" fill="#444">LLM provider switch &#8212; generates grounded answer</text>
+
+  <!-- B6 -->
+  <rect x="40" y="710" width="560" height="100" rx="8" fill="#ffffff" stroke="#4a9a4a" stroke-width="1.5"/>
+  <text x="320" y="748" text-anchor="middle" font-size="15" font-weight="bold" fill="#1f1f1f">synthesizer.py</text>
+  <text x="320" y="774" text-anchor="middle" font-size="12.5" fill="#444">TTS provider switch &#8212; synthesizes answer audio</text>
+
+  <!-- B7 -->
+  <rect x="40" y="840" width="560" height="100" rx="8" fill="#ffffff" stroke="#4a78b3" stroke-width="1.5"/>
+  <text x="320" y="868" text-anchor="middle" font-size="15" font-weight="bold" fill="#1f1f1f">avatar_window.py + lip_sync.py</text>
+  <text x="320" y="894" text-anchor="middle" font-size="12.5" fill="#444">PyQt5 render window plays the audio and</text>
+  <text x="320" y="914" text-anchor="middle" font-size="12.5" fill="#444">animates mouth shapes via Rhubarb Lip Sync</text>
+
+  <!-- B8 -->
+  <rect x="40" y="970" width="560" height="100" rx="8" fill="#ffffff" stroke="#4a78b3" stroke-width="1.5"/>
+  <text x="320" y="1008" text-anchor="middle" font-size="15" font-weight="bold" fill="#1f1f1f">meeting_mode.py</text>
+  <text x="320" y="1034" text-anchor="middle" font-size="12.5" fill="#444">Virtual camera &amp; microphone output</text>
+
+  <!-- Main pipeline arrows (downward, single direction) -->
+  <line x1="320" y1="160" x2="320" y2="190" stroke="#444" stroke-width="2" marker-end="url(#arrow)"/>
+  <text x="335" y="180" font-size="11" fill="#666">transcribed question</text>
+
+  <line x1="320" y1="290" x2="320" y2="320" stroke="#444" stroke-width="2" marker-end="url(#arrow)"/>
+  <text x="335" y="310" font-size="11" fill="#666">HTTP POST /ask, /ask/speak</text>
+
+  <line x1="320" y1="420" x2="320" y2="450" stroke="#444" stroke-width="2" marker-end="url(#arrow)"/>
+  <text x="335" y="440" font-size="11" fill="#666">user query</text>
+
+  <line x1="320" y1="550" x2="320" y2="580" stroke="#444" stroke-width="2" marker-end="url(#arrow)"/>
+  <text x="335" y="570" font-size="11" fill="#666">prompt + retrieved context</text>
+
+  <line x1="320" y1="680" x2="320" y2="710" stroke="#444" stroke-width="2" marker-end="url(#arrow)"/>
+  <text x="335" y="700" font-size="11" fill="#666">answer text + citations</text>
+
+  <line x1="320" y1="810" x2="320" y2="840" stroke="#444" stroke-width="2" marker-end="url(#arrow)"/>
+  <text x="335" y="830" font-size="11" fill="#666">HTTP response: answer text + audio</text>
+
+  <line x1="320" y1="940" x2="320" y2="970" stroke="#444" stroke-width="2" marker-end="url(#arrow)"/>
+  <text x="335" y="960" font-size="11" fill="#666">rendered avatar + audio</text>
+
+  <!-- ===================== SIDE / DEPENDENCY BOXES ===================== -->
+
+  <!-- S3: D-ID (optional) -->
+  <rect x="660" y="320" width="460" height="100" rx="8" fill="#f3eefb" stroke="#9a6ad1" stroke-width="1.5" stroke-dasharray="6 4"/>
+  <text x="680" y="343" font-size="11" font-style="italic" fill="#6a3fa0">optional &#8212; only for POST /ask/video</text>
+  <text x="680" y="368" font-size="15" font-weight="bold" fill="#1f1f1f">D-ID API</text>
+  <text x="680" y="392" font-size="12.5" fill="#444">talking-avatar video generation</text>
+
+  <!-- S4: ChromaDB -->
+  <rect x="660" y="450" width="460" height="100" rx="8" fill="#fdf3e0" stroke="#caa15a" stroke-width="1.5"/>
+  <text x="680" y="473" font-size="11" font-style="italic" fill="#8a6515">queried by the RAG Pipeline for retrieval</text>
+  <text x="680" y="498" font-size="15" font-weight="bold" fill="#1f1f1f">ChromaDB vector store &#8212; vectordb/</text>
+  <text x="680" y="520" font-size="12.5" fill="#444">per-persona collections, built offline from</text>
+  <text x="680" y="540" font-size="12.5" fill="#444">data/raw &amp; data/processed via embed_and_upsert.py</text>
+
+  <!-- S5: LLM providers -->
+  <rect x="660" y="580" width="460" height="100" rx="8" fill="#f3eefb" stroke="#9a6ad1" stroke-width="1.5"/>
+  <text x="680" y="603" font-size="11" font-style="italic" fill="#6a3fa0">called by llm_client.py</text>
+  <text x="680" y="628" font-size="15" font-weight="bold" fill="#1f1f1f">Ollama (local, default) /</text>
+  <text x="680" y="652" font-size="13" fill="#444">OpenAI / Anthropic API</text>
+
+  <!-- S6: TTS providers -->
+  <rect x="660" y="710" width="460" height="100" rx="8" fill="#f3eefb" stroke="#9a6ad1" stroke-width="1.5"/>
+  <text x="680" y="733" font-size="11" font-style="italic" fill="#6a3fa0">called by synthesizer.py</text>
+  <text x="680" y="758" font-size="15" font-weight="bold" fill="#1f1f1f">Piper (local, default) &#8212; models/piper/*.onnx</text>
+  <text x="680" y="782" font-size="13" fill="#444">/ Vapi (cloud) / pyttsx3 (fallback)</text>
+
+  <!-- S7: avatar assets -->
+  <rect x="660" y="840" width="460" height="100" rx="8" fill="#fdf3e0" stroke="#caa15a" stroke-width="1.5"/>
+  <text x="680" y="863" font-size="11" font-style="italic" fill="#8a6515">loaded by avatar_window.py for rendering</text>
+  <text x="680" y="888" font-size="15" font-weight="bold" fill="#1f1f1f">avatar/frames/, avatar/videos/</text>
+  <text x="680" y="910" font-size="12.5" fill="#444">idle / talking / thinking frames</text>
+  <text x="680" y="930" font-size="12.5" fill="#444">(FILM-interpolated transitions)</text>
+
+  <!-- S8: Zoom / Meet -->
+  <rect x="660" y="970" width="460" height="100" rx="8" fill="#f3eefb" stroke="#9a6ad1" stroke-width="1.5"/>
+  <text x="680" y="993" font-size="11" font-style="italic" fill="#6a3fa0">destination for meeting_mode.py output</text>
+  <text x="680" y="1018" font-size="15" font-weight="bold" fill="#1f1f1f">Zoom / Google Meet</text>
+  <text x="680" y="1040" font-size="12.5" fill="#444">via OBS + BlackHole, pyvirtualcam,</text>
+  <text x="680" y="1060" font-size="12.5" fill="#444">Zoom SDK, or Playwright (browser join)</text>
+
+  <!-- Side arrows (single direction, main -> dependency) -->
+  <line x1="600" y1="370" x2="660" y2="370" stroke="#9a6ad1" stroke-width="2" stroke-dasharray="6 4" marker-end="url(#arrow)"/>
+  <line x1="600" y1="500" x2="660" y2="500" stroke="#caa15a" stroke-width="2" marker-end="url(#arrow)"/>
+  <line x1="600" y1="630" x2="660" y2="630" stroke="#9a6ad1" stroke-width="2" marker-end="url(#arrow)"/>
+  <line x1="600" y1="760" x2="660" y2="760" stroke="#9a6ad1" stroke-width="2" marker-end="url(#arrow)"/>
+  <line x1="600" y1="890" x2="660" y2="890" stroke="#caa15a" stroke-width="2" marker-end="url(#arrow)"/>
+  <line x1="600" y1="1020" x2="660" y2="1020" stroke="#9a6ad1" stroke-width="2" marker-end="url(#arrow)"/>
+
+  <!-- Legend -->
+  <rect x="660" y="60" width="22" height="22" fill="#fdf3e0" stroke="#caa15a" stroke-width="1.5"/>
+  <text x="690" y="76" font-size="13" fill="#333">Local data &amp; storage (gitignored / generated)</text>
+  <rect x="660" y="92" width="22" height="22" fill="#f3eefb" stroke="#9a6ad1" stroke-width="1.5"/>
+  <text x="690" y="108" font-size="13" fill="#333">External / pluggable service (optional, configurable)</text>
+  <text x="660" y="145" font-size="12.5" fill="#555">All arrows show the direction of a single request:</text>
+  <text x="660" y="166" font-size="12.5" fill="#555">voice in &#8594; backend RAG/LLM/TTS &#8594; avatar out.</text>
+  <text x="660" y="187" font-size="12.5" fill="#555">Side boxes are dependencies called by the</text>
+  <text x="660" y="208" font-size="12.5" fill="#555">adjacent pipeline step (not part of the main flow).</text>
+
+</svg>

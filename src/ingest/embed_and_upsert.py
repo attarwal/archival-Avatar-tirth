@@ -1,22 +1,20 @@
-import chromadb
-from sentence_transformers import SentenceTransformer
-import os, pathlib, uuid
+import hashlib
+import pathlib
 from typing import Optional
+
+import chromadb
+
+from src.ingest.corpus import (
+    CORPUS_PIPELINE,
+    EXPECTED_AUTHOR_COUNTS,
+    PRIMARY_TEXT_MANIFEST,
+    REPOSITORY_ROOT,
+    CorpusSource,
+    stable_chunk_id,
+)
+from src.rag.embeddings import configured_embedding_model, get_embedder
 from src.utils.chunk import semantic_chunks
 from src.config import settings
-
-
-def get_embedder():
-    if settings.embeddings_provider == "openai":
-        from openai import OpenAI
-        client = OpenAI(api_key=settings.openai_api_key)
-        def emb(texts):
-            resp = client.embeddings.create(model="text-embedding-3-small", input=texts)
-            return [d.embedding for d in resp.data]
-        return emb
-    else:
-        model = SentenceTransformer(settings.sentence_transformer)
-        return lambda texts: model.encode(texts, normalize_embeddings=True).tolist()
 
 
 def get_collection(name: str):
@@ -39,6 +37,95 @@ def detect_author_from_filename(filename: str) -> Optional[str]:
     return None
 
 
+def _existing_source_record_ids(collection, source_names: set[str]) -> list[str]:
+    """Find prior managed or legacy records for tracked source files."""
+
+    existing = collection.get(include=["metadatas"])
+    ids_to_delete = []
+    for record_id, metadata in zip(
+        existing.get("ids") or [], existing.get("metadatas") or []
+    ):
+        metadata = metadata or {}
+        if (
+            metadata.get("source") in source_names
+            or metadata.get("corpus_pipeline") == CORPUS_PIPELINE
+        ):
+            ids_to_delete.append(record_id)
+    return ids_to_delete
+
+
+def _source_records(source: CorpusSource, root: pathlib.Path):
+    processed_file = source.processed_file(root)
+    if not processed_file.is_file():
+        raise FileNotFoundError(
+            f"Processed corpus source is missing: {processed_file}. "
+            "Run python -m src.ingest.build_corpus."
+        )
+    chunks = semantic_chunks(processed_file.read_text(encoding="utf-8"))
+    if len(chunks) != source.expected_chunks:
+        raise ValueError(
+            f"{source.source_name} produced {len(chunks)} chunks; "
+            f"expected {source.expected_chunks}"
+        )
+    for index, chunk in enumerate(chunks):
+        yield (
+            stable_chunk_id(source, index),
+            chunk["text"],
+            {
+                "author": source.author,
+                "chunk": index,
+                "corpus_pipeline": CORPUS_PIPELINE,
+                "embedding_model": configured_embedding_model(),
+                "source": source.source_name,
+            },
+        )
+
+
+def synchronize_primary_corpus(
+    manifest: tuple[CorpusSource, ...] = PRIMARY_TEXT_MANIFEST,
+    root: pathlib.Path = REPOSITORY_ROOT,
+) -> dict[str, int]:
+    """Replace tracked source records with one deterministic corpus snapshot."""
+
+    embed = get_embedder()
+    counts: dict[str, int] = {}
+    authors = dict.fromkeys(source.author for source in manifest)
+    for author in authors:
+        sources = tuple(source for source in manifest if source.author == author)
+        collection = get_collection(sources[0].collection_name)
+        previous_ids = _existing_source_record_ids(
+            collection, {source.source_name for source in sources}
+        )
+
+        records = [
+            record for source in sources for record in _source_records(source, root)
+        ]
+        ids = [record[0] for record in records]
+        documents = [record[1] for record in records]
+        metadatas = [record[2] for record in records]
+        if documents:
+            collection.upsert(
+                ids=ids,
+                documents=documents,
+                embeddings=embed(documents),
+                metadatas=metadatas,
+            )
+        stale_ids = [record_id for record_id in previous_ids if record_id not in ids]
+        if stale_ids:
+            collection.delete(ids=stale_ids)
+        counts[author] = len(ids)
+        expected = EXPECTED_AUTHOR_COUNTS.get(author)
+        if expected is not None and counts[author] != expected:
+            raise ValueError(
+                f"{author} corpus has {counts[author]} chunks; expected {expected}"
+            )
+        print(
+            f"Upserted {counts[author]} synchronized chunks into "
+            f"'{sources[0].collection_name}'"
+        )
+    return counts
+
+
 def upsert_folder_to_coll(processed_dir: str, coll_name: str):
     """
     Upsert files to collection(s). 
@@ -53,7 +140,7 @@ def upsert_folder_to_coll(processed_dir: str, coll_name: str):
         print(f"Skipping {processed_dir} - directory does not exist")
         return
     
-    txt_files = list(processed.glob("*.txt"))
+    txt_files = sorted(processed.glob("*.txt"))
     if not txt_files:
         print(f"Skipping {processed_dir} - no .txt files found")
         return
@@ -82,7 +169,10 @@ def upsert_folder_to_coll(processed_dir: str, coll_name: str):
                     "chunk": i,
                     "author": author  # Add author to metadata
                 })
-                author_collections[author]["ids"].append(str(uuid.uuid4()))
+                identity = f"{p.name}:{i}"
+                author_collections[author]["ids"].append(
+                    hashlib.sha256(identity.encode("utf-8")).hexdigest()
+                )
         
         # Upsert to separate collections per author
         for author, data in author_collections.items():
@@ -99,6 +189,9 @@ def upsert_folder_to_coll(processed_dir: str, coll_name: str):
             author_coll_name = coll_map.get(author, f"avatars_{author}")
             coll = get_collection(author_coll_name)
             
+            previous_ids = _existing_source_record_ids(
+                coll, {metadata["source"] for metadata in data["metadatas"]}
+            )
             vecs = embed(data["docs"])
             coll.upsert(
                 documents=data["docs"], 
@@ -106,6 +199,13 @@ def upsert_folder_to_coll(processed_dir: str, coll_name: str):
                 metadatas=data["metadatas"], 
                 ids=data["ids"]
             )
+            stale_ids = [
+                record_id
+                for record_id in previous_ids
+                if record_id not in data["ids"]
+            ]
+            if stale_ids:
+                coll.delete(ids=stale_ids)
             print(f"✅ Upserted {len(data['ids'])} chunks into '{author_coll_name}' collection (author: {author})")
     else:
         # Legacy: single collection for instructor or other collections
@@ -117,20 +217,27 @@ def upsert_folder_to_coll(processed_dir: str, coll_name: str):
             for i, ch in enumerate(chunks):
                 docs.append(ch["text"])
                 metadatas.append({"source": p.name, "chunk": i})
-                ids.append(str(uuid.uuid4()))
+                identity = f"{p.name}:{i}"
+                ids.append(hashlib.sha256(identity.encode("utf-8")).hexdigest())
         
         if not docs:
             print(f"Skipping {processed_dir} - no chunks generated")
             return
         
         coll = get_collection(coll_name)
+        previous_ids = _existing_source_record_ids(
+            coll, {metadata["source"] for metadata in metadatas}
+        )
         vecs = embed(docs)
         coll.upsert(documents=docs, embeddings=vecs, metadatas=metadatas, ids=ids)
+        stale_ids = [record_id for record_id in previous_ids if record_id not in ids]
+        if stale_ids:
+            coll.delete(ids=stale_ids)
         print(f"✅ Upserted {len(ids)} chunks into '{coll_name}' collection")
 
 
 if __name__ == "__main__":
-    upsert_folder_to_coll("data/processed", settings.coll_avatars)
+    synchronize_primary_corpus()
     # For instructor corpus, preprocess separately into data/processed_instructor
     upsert_folder_to_coll("data/processed_instructor", settings.coll_instructor)
 

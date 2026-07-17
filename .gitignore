@@ -84,6 +84,7 @@ vectordb/
 .env
 .env.local
 .env.*.local
+.!env.example
 
 # Logs
 *.log
@@ -166,4 +167,20 @@ $RECYCLE.BIN/
 
 # Project specific
 server.log
+.meet_browser_profile/
 
+# Local nested repos / environments / generated artifacts
+film/
+.film-venv/
+.server.pid
+notes/
+status_update.docx
+status_update.pdf
+Tirth_Thesis_Proposal (1).pdf
+
+# Avatar generated/interpolated frames (can be regenerated)
+avatar/frames/*/talking_interp/
+avatar/frames/*/thinking_interp/
+avatar/frames/*/talking/interpolated_frames/
+
+thesis_revised.pdf
